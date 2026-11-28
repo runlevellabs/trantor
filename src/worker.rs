@@ -435,7 +435,10 @@ pub fn key(store: &Store, w: &Worker, keys: &[String]) -> Result<()> {
 }
 
 pub fn focus(w: &Worker) -> Result<()> {
-    mux::get(&w.backend)?.focus(&w.pane())
+    mux::get(&w.backend)?.focus(&w.pane())?;
+    let name = if w.task.is_empty() { &w.name } else { &w.task };
+    println!("focused {name}");
+    Ok(())
 }
 
 pub fn status(store: &Store, project: Option<&Project>, json: bool) -> Result<()> {

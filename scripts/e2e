@@ -68,6 +68,7 @@ finish() {
   done
   cog daemon stop > /dev/null 2>&1 || true
   [ -z "${session:-}" ] || rex kill "$session" > /dev/null 2>&1 || true
+  [ -z "${far:-}" ] || rex kill "$far" > /dev/null 2>&1 || true
   echo "state kept for inspection: $T"
 }
 trap finish EXIT
@@ -76,6 +77,8 @@ created=$(rex new --autostart=false "e2e-$(basename "$T")" -c "$T" --json)
 session=$(printf '%s' "$created" | jq -er '.session_id')
 REX_BLOCK=$(printf '%s' "$created" | jq -er '.initial_windows[0].block_ids[0]')
 export REX_SESSION=$session REX_BLOCK
+# Without this, focus would switch the user's own Rex app to this session.
+export REX_CLIENT=e2e-no-app
 
 # the skill built into the binary; no terminal, project or daemon needed
 outside() { (cd "$T" && env -u REX_SESSION -u REX_SERVER -u REX_BLOCK HOME="$T/fakehome" "$BIN" "$@"); }
@@ -323,17 +326,33 @@ rc cog wait --for 30s tk-1
 has "tk-1 DONE" "$out" "ticket worker reports"
 ok "start"
 
-out=$(cog start TK-1 --command "$T/agent")
-has "already has a worker" "$out" "second start focuses the worker"
+active() { rex session inspect "$1" --json | jq -r '.active_window_id'; }
+wfield() { cog status --json | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]'; }
+[ "$(active "$REX_SESSION")" != "$(wfield tk-1 window)" ] || fail "the ticket's tab starts in the background"
+rc cog start TK-1 --command "$T/agent"
+has "already has a worker" "$out" "second start says a worker exists"
 [ "$(cog status --json | jq '[.[] | select(.name == "tk-1")] | length')" = 1 ] || fail "second start spawns nothing"
+[ "$(active "$REX_SESSION")" = "$(wfield tk-1 window)" ] || fail "second start makes the worker's tab active"
+[ "$code" = 1 ] || fail "focus with no Rex app fails" "$out"
+has 'client target "e2e-no-app" not found' "$out" "focus passes on Rex's error"
+case "$out" in *focused*) fail "focus claims success it did not have" "$out" ;; esac
 ok "start again focuses"
+
+far=$(rex new --autostart=false "e2e-far-$(basename "$T")" -c "$T" --json | jq -er '.session_id')
+echo "TASK: wait" | cog spawn yonder --session "$far" --command "$T/agent" > /dev/null
+[ "$(wfield yonder session)" = "$far" ] || fail "worker opens in the other session"
+[ "$(active "$far")" != "$(wfield yonder window)" ] || fail "the other session's worker starts in the background"
+rc cog focus yonder
+[ "$(active "$far")" = "$(wfield yonder window)" ] || fail "focus reaches a worker in another session" "$out"
+has "did not switch to the worker" "$out" "focus in another session reports the app step"
+cog close --keep yonder > /dev/null
+ok "focus in another session"
 
 # pull requests from the stub gh: stored, shown, announced once per PR
 pr() {
   printf '[{"number": %s, "url": "https://github.com/example/e2e/pull/%s", "state": "%s", "isDraft": %s, "headRefOid": "%s", "statusCheckRollup": %s}]\n' \
     "$2" "$2" "$3" "$4" "${6:-abc123}" "$5" > "$GH_STUB/$(printf %s "$1" | tr / _).json"
 }
-wfield() { cog status --json | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]'; }
 await() {
   for _ in $(seq 40); do [ "$(wfield "$1" "$2")" = "$3" ] && return 0; sleep 0.5; done
   fail "$4" "$2 is $(wfield "$1" "$2")"
@@ -453,8 +472,9 @@ await eta status closed "a merged pull request with an extra local commit closes
 [ ! -e .cogitor/worktrees/zeta ] || fail "a merged worker's worktree goes"
 git show-ref -q --verify refs/heads/cogitor/zeta && fail "a branch merged at its tip is deleted"
 git show-ref -q --verify refs/heads/cogitor/eta || fail "a branch with an extra commit stays"
-has "branch cogitor/eta kept (unmerged: 1 commit(s) not in merged pull request #22)" \
-  "$(cat "$COGITOR_HOME/daemon.log")" "close-out says how many commits are unmerged"
+kept="branch cogitor/eta kept (unmerged: 1 commit(s) not in merged pull request #22)"
+for _ in $(seq 20); do grep -qF "$kept" "$COGITOR_HOME/daemon.log" && break; sleep 0.25; done
+has "$kept" "$(cat "$COGITOR_HOME/daemon.log")" "close-out says how many commits are unmerged"
 await theta note "pull request #23 is merged, but uncommitted work is here" "the dirty worker says why"
 [ "$(wstatus theta)" != closed ] || fail "a merged worker with uncommitted work stays"
 [ -f .cogitor/worktrees/theta/wip.txt ] || fail "uncommitted work still on disk"
