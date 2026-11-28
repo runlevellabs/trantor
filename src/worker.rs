@@ -202,6 +202,17 @@ fn read_spec(file: Option<&Path>) -> Result<String> {
     Ok(text)
 }
 
+fn spec_title(spec: &str, task: &str) -> String {
+    let first = spec.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let title = first.strip_prefix("TASK:").unwrap_or(first).trim_start();
+    let title = title
+        .strip_prefix(task)
+        .filter(|_| !task.is_empty())
+        .and_then(|t| t.strip_prefix(':'))
+        .unwrap_or(title);
+    title.trim().to_string()
+}
+
 fn extra_protocol() -> String {
     let dir = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -391,6 +402,7 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
 
     let env_json = serde_json::to_string(&user_env.iter().cloned().collect::<BTreeMap<_, _>>())?;
     let env_line: Vec<String> = user_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let task = o.task.as_ref().map(|t| t.1.as_str()).unwrap_or_default();
     let row = store.insert_worker(&NewWorker {
         project_id: project.id,
         name: id,
@@ -403,8 +415,9 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         pane: &pane,
         quiet_secs: o.quiet,
         env: &env_json,
-        task: o.task.as_ref().map(|t| t.1.as_str()).unwrap_or_default(),
+        task,
         tracker_id: o.task.as_ref().map(|t| t.0).unwrap_or(0),
+        title: &spec_title(&spec_text, task),
     })?;
     store.event(row, "spawned", "")?;
 

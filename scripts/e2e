@@ -140,7 +140,7 @@ ok "init"
 # spawn, report, wait; extra rules come from the old protocol file while it is the only one
 mkdir -p "$XDG_CONFIG_HOME/cogitor"
 echo "Rule from the old protocol file." > "$XDG_CONFIG_HOME/cogitor/protocol.md"
-echo "TASK: say done" | cog spawn alpha --command "$T/agent" > /dev/null
+echo "TASK: report once" | cog spawn alpha --command "$T/agent" > /dev/null
 rc cog wait --for 30s
 [ "$code" = 0 ] || fail "wait returns 0 on a report" "$out"
 has "alpha DONE $REPO/.trantor/workers/alpha/report.md" "$out" "wait prints the report event"
@@ -320,11 +320,34 @@ jq -e '.hooks.Stop[0].hooks[0].command | test("hook")' .trantor/workers/hooked/h
 ok "hooks"
 
 # board: renders the workers, and a key press closes one
+# Prints each row that repeats the state its group heading already gives.
+repeats() {
+  awk '
+    /───/ { if (g != "") exit; next }
+    { line = $0; sub(/^› /, "", line); sub(/^ +/, "", line) }
+    line ~ /^(▾ |▸ )?(Needs you|Working|Done|Closed) [0-9]+$/ {
+      g = line; sub(/^(▾ |▸ )/, "", g); sub(/ [0-9]+$/, "", g); next
+    }
+    g == "Working" && tolower(line) ~ /(^|[^a-z])working([^a-z]|$)/ { print }
+    g == "Done" && tolower(line) ~ /(^|[^a-z])done([^a-z]|$)/ { print }
+    g == "Closed" && tolower(line) ~ /(^|[^a-z])closed([^a-z]|$)/ { print }
+  '
+}
+echo "TASK: hold the line" | cog spawn hold --quiet 10m --command "sleep 600" > /dev/null
 board=$(cog up | awk '{ print $NF }')
 sleep 1.5
 screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
 has "Needs you" "$screen" "board groups workers"
+has "Working 1" "$screen" "board groups the working worker"
 has "no network" "$screen" "board shows the report summary"
+rex send-key -s "$REX_SESSION" -b "$board" end
+sleep 0.3
+rex capture -s "$REX_SESSION" -b "$board" --trim > "$T/workers.txt"
+has "report once" "$(grep alpha "$T/workers.txt")" "an ad-hoc worker's row shows its spec's task"
+has "question" "$(printf '%s\n' "$screen" | grep asker)" "a row in Needs you says why"
+bad=$(printf '%s\n' "$screen" | repeats)
+[ -z "$bad" ] || fail "no row repeats its group's state" "$bad"
+case "$(printf '%s\n' "$screen" | grep TITLE)" in *STATE*|*MODEL*|*ROUND*) fail "the state, model and round columns are gone" "$screen" ;; esac
 closed() { cog status --json | jq -r '[.[] | select(.status == "closed")] | length'; }
 before=$(closed)
 rex send-key -s "$REX_SESSION" -b "$board" g
@@ -339,7 +362,8 @@ press() { rex send-key -s "$REX_SESSION" -b "$board" "$@"; sleep 0.3; }
 look() { rex capture -s "$REX_SESSION" -b "$board" --trim; }
 press 4
 screen=$(look)
-has "4 Settings" "$screen" "the header lists the settings tab"
+has "Settings" "$(printf '%s\n' "$screen" | head -n 1)" "the header lists the settings tab"
+has "1-4 views" "$screen" "the footer says the number keys switch views"
 has "Worker effort" "$screen" "settings view lists the effort"
 has "Workers per tab" "$screen" "settings view lists the workers per tab"
 has "(default)" "$(printf '%s\n' "$screen" | grep 'Worker effort')" "settings view marks a default"
@@ -388,9 +412,9 @@ has "PROJECT" "$out" "status --all from elsewhere"
 ok "cross-project lookup"
 
 # close everything; no pane may outlive its worker
-cog close alpha asker delta echo1 hooked > /dev/null
+cog close alpha asker delta echo1 hooked hold > /dev/null
 WS=$(db "SELECT value FROM settings WHERE key = 'workers.session'")
-left=$(rex session inspect "$WS" --json | jq -r '.windows[]?.layers[].blocks[].label' | grep -Ec '^(alpha|asker|envy|beta|gamma|delta|echo1|hooked)$' || true)
+left=$(rex session inspect "$WS" --json | jq -r '.windows[]?.layers[].blocks[].label' | grep -Ec '^(alpha|asker|envy|beta|gamma|delta|echo1|hooked|hold)$' || true)
 [ "$left" = 0 ] || fail "panes left open: $left"
 rc cog spawn alpha --command "$T/agent" --spec /dev/null
 [ "$code" = 1 ] || fail "spawn refuses an existing ID"
@@ -568,7 +592,10 @@ ok "pull request tracked and announced"
 
 board=$(cog up | awk '{ print $NF }')
 sleep 1.5
-has "#12 failing" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "board shows the PR on the worker row"
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+has "#12 failing" "$screen" "board shows the PR on the worker row"
+has "First ticket" "$(printf '%s\n' "$screen" | grep 'TK-1' | head -n 1)" "a ticket worker's row shows the ticket title"
+has "TK-1 · trantor/TK-1 · " "$screen" "the preview title names the branch"
 rex send-key -s "$REX_SESSION" -b "$board" 2
 sleep 0.5
 has "#12 failing" "$(rex capture -s "$REX_SESSION" -b "$board" --trim | grep TK-1)" "board shows the PR on the issue row"
@@ -576,7 +603,7 @@ ok "board shows the PR"
 
 # o opens the issue's pull request by default, the ticket when set so
 opened() { for _ in $(seq 20); do [ "$(tail -n 1 "$T/opened" 2>/dev/null)" = "$1" ] && return 0; sleep 0.2; done; fail "$2" "opened: $(tail -n 1 "$T/opened" 2>/dev/null)"; }
-has "› TK-1" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "the cursor starts on TK-1"
+has "TK-1" "$(rex capture -s "$REX_SESSION" -b "$board" --trim | grep '^›')" "the cursor starts on TK-1"
 rex send-key -s "$REX_SESSION" -b "$board" o
 opened https://github.com/example/e2e/pull/12 "o opens the pull request"
 sleep 0.3
@@ -617,7 +644,9 @@ printf '%s\n' "$screen" > "$T/today.txt"
 for group in "Ready to merge 1" "Needs you" "In progress 1" "Up next 2" "Done since yesterday 0"; do
   has "$group" "$screen" "today shows $group"
 done
-has "1 ready · 0 need you · 1 in progress · 2 up next · 0 done" "$screen" "today header counts"
+case "$(printf '%s\n' "$screen" | grep "$(date '+%a %-d %b %Y')")" in *ready*|*"up next"*) fail "today's header leaves the counts to the headings" "$screen" ;; esac
+has "In Review" "$(printf '%s\n' "$screen" | grep TK-1)" "today shows a status that says more than its group"
+case "$(printf '%s\n' "$screen" | grep TK-3)" in *"To Do"*) fail "today hides a status its group already gives" "$screen" ;; esac
 has "$(date '+%a %-d %b %Y')" "$screen" "today header has the date"
 has "#12 passing" "$(printf '%s\n' "$screen" | grep TK-1)" "a passing open PR is ready to merge"
 has "Filed from the terminal" "$(printf '%s\n' "$screen" | grep TK-3)" "a todo ticket is up next"

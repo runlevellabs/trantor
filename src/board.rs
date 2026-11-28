@@ -214,6 +214,9 @@ fn pr_color(pr: &str) -> Color {
 }
 
 fn clip(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if s.chars().count() <= width {
         return s.to_string();
     }
@@ -228,6 +231,240 @@ fn rule(width: usize) -> Line<'static> {
 
 fn issue_id(i: &IssueRow) -> String {
     format!("{}:{}", i.tracker_id, i.issue.key)
+}
+
+fn label(w: &Worker) -> &str {
+    if w.task.is_empty() { &w.name } else { &w.task }
+}
+
+fn mark(w: &Worker) -> Span<'static> {
+    let glyph = match worker_group(w) {
+        0 => "▲ ",
+        1 => "● ",
+        2 => "✓ ",
+        _ => "○ ",
+    };
+    Span::styled(glyph, Style::new().fg(color(&w.state())))
+}
+
+fn no_mark() -> Span<'static> {
+    Span::raw("  ")
+}
+
+fn reason(w: &Worker) -> Span<'static> {
+    if worker_group(w) != 0 {
+        return Span::raw("");
+    }
+    let state = w.state();
+    let style = Style::new().fg(color(&state));
+    Span::styled(state, style)
+}
+
+fn round(w: &Worker) -> String {
+    if w.round >= 2 { format!("r{}", w.round) } else { String::new() }
+}
+
+fn detail(w: &Worker) -> Span<'static> {
+    let note = w.note.lines().next().unwrap_or_default().trim().to_string();
+    let pr = w.pr();
+    if worker_group(w) == 0 && !note.is_empty() {
+        return Span::raw(note);
+    }
+    if !pr.is_empty() {
+        let style = Style::new().fg(pr_color(&pr));
+        return Span::styled(pr, style);
+    }
+    Span::raw(note)
+}
+
+fn says_more(status: &str, category: &str) -> bool {
+    let plain: String = status
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    let same: &[&str] = match category {
+        "doing" => &["inprogress", "doing", "started", "active"],
+        "done" => &["done", "closed", "resolved", "complete", "completed"],
+        _ => &["todo", "open", "new", "unstarted", "upnext"],
+    };
+    !plain.is_empty() && !same.contains(&plain.as_str())
+}
+
+fn short_model(model: &str) -> String {
+    let Some(rest) = model.strip_prefix("claude-") else {
+        return model.to_string();
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    let number = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let words = parts.iter().take_while(|p| !number(p)).count();
+    let version: Vec<&str> = parts[words..]
+        .iter()
+        .take_while(|p| number(p) && p.len() <= 2)
+        .copied()
+        .collect();
+    let tail = &parts[words + version.len()..];
+    if words == 0 || version.is_empty() || !tail.iter().all(number) {
+        return model.to_string();
+    }
+    format!("{} {}", parts[..words].join(" "), version.join("."))
+}
+
+fn today_label(r: &TodayRow) -> String {
+    match (&r.issue, &r.worker) {
+        (Some(i), _) => i.issue.key.clone(),
+        (None, Some(w)) => label(w).to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+fn today_project(r: &TodayRow) -> &str {
+    match (&r.issue, &r.worker) {
+        (Some(i), _) => &i.project,
+        (None, Some(w)) => &w.project,
+        (None, None) => "",
+    }
+}
+
+const TAG_MAX: usize = 14;
+
+struct Cells {
+    on: bool,
+    mark: Span<'static>,
+    project: String,
+    label: String,
+    title: String,
+    tag: Span<'static>,
+    round: String,
+    age: String,
+    detail: Span<'static>,
+}
+
+enum Item {
+    Gap,
+    Head {
+        on: bool,
+        fold: Option<bool>,
+        name: &'static str,
+        count: usize,
+    },
+    Row(Cells),
+}
+
+fn lit(mut spans: Vec<Span<'static>>, on: bool, width: usize) -> Line<'static> {
+    if !on {
+        return Line::from(spans);
+    }
+    for s in &mut spans {
+        if s.style.fg == Some(Color::DarkGray) {
+            s.style.fg = None;
+        }
+    }
+    let used: usize = spans.iter().map(Span::width).sum();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    Line::from(spans).style(Style::new().bg(Color::DarkGray))
+}
+
+fn table(
+    items: Vec<Item>,
+    width: usize,
+    names: Option<[&str; 3]>,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
+    let [label_h, tag_h, detail_h] = names.unwrap_or(["", "", ""]);
+    let rows: Vec<&Cells> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Row(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let widest = |get: fn(&Cells) -> usize, head: &str| match rows.iter().map(|c| get(c)).max() {
+        Some(w) if w > 0 => w.max(head.chars().count()),
+        _ => 0,
+    };
+    let label_w = widest(|c| c.label.chars().count(), label_h);
+    let project_w = widest(|c| c.project.chars().count(), "PROJECT");
+    let tag_w = widest(|c| c.tag.content.chars().count(), tag_h).min(TAG_MAX);
+    let round_w = widest(|c| c.round.chars().count(), "");
+    let age_w = widest(|c| c.age.chars().count(), "AGE");
+    let title_n = rows.iter().map(|c| c.title.chars().count()).max().unwrap_or(0).max(5);
+    let detail_n = rows.iter().map(|c| c.detail.content.chars().count()).max().unwrap_or(0);
+    let col = |w: usize| if w > 0 { w + 2 } else { 0 };
+    let room = width.saturating_sub(
+        5 + col(label_w) + col(project_w) + col(tag_w) + col(round_w) + col(age_w),
+    );
+    let title_w = match detail_n {
+        0 => title_n.min(room),
+        d => title_n.min(room.saturating_sub(2 + d.min(room / 3))),
+    };
+    let detail_w = room.saturating_sub(title_w + 2);
+    let cell = |s: &str, w: usize| match w {
+        0 => String::new(),
+        w => format!("{:<w$}  ", clip(s, w)),
+    };
+    let right = |s: &str, w: usize| match w {
+        0 => String::new(),
+        w => format!("{s:>w$}  "),
+    };
+    let header = match names {
+        None => Vec::new(),
+        Some(_) => {
+            let mut h = String::from("    ");
+            h += &cell("PROJECT", project_w);
+            h += &cell(label_h, label_w);
+            h += &format!("{:<title_w$}  ", clip("TITLE", title_w));
+            h += &cell(tag_h, tag_w);
+            h += &cell("", round_w);
+            h += &right("AGE", age_w);
+            if detail_w > 0 && detail_n > 0 {
+                h += detail_h;
+            }
+            vec![Line::styled(h.trim_end().to_string(), DIM), rule(width)]
+        }
+    };
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for item in items {
+        match item {
+            Item::Gap => lines.push(Line::raw("")),
+            Item::Head { on, fold, name, count } => {
+                if on {
+                    at = lines.len();
+                }
+                let mark = match fold {
+                    Some(true) => "▾ ",
+                    Some(false) => "▸ ",
+                    None => "",
+                };
+                let spans = vec![
+                    Span::raw(if on { "› " } else { "  " }),
+                    Span::styled(mark, DIM),
+                    Span::styled(name, BOLD),
+                    Span::styled(format!(" {count}"), DIM),
+                ];
+                lines.push(lit(spans, on, width));
+            }
+            Item::Row(c) => {
+                if c.on {
+                    at = lines.len();
+                }
+                let strong = if c.on { BOLD } else { Style::new() };
+                let spans = vec![
+                    Span::raw(if c.on { "› " } else { "  " }),
+                    c.mark,
+                    Span::styled(cell(&c.project, project_w), DIM),
+                    Span::styled(cell(&c.label, label_w), DIM),
+                    Span::styled(format!("{:<title_w$}  ", clip(&c.title, title_w)), strong),
+                    Span::styled(cell(&c.tag.content, tag_w), c.tag.style),
+                    Span::styled(cell(&c.round, round_w), DIM),
+                    Span::styled(right(&c.age, age_w), DIM),
+                    Span::styled(clip(&c.detail.content, detail_w), c.detail.style),
+                ];
+                lines.push(lit(spans, c.on, width));
+            }
+        }
+    }
+    (header, lines, at)
 }
 
 // Keeps the cursor where it was when the row under it goes away.
@@ -609,294 +846,157 @@ impl Board {
     }
 
     fn worker_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
-        let mut lines = Vec::new();
-        let mut at = 0;
         if self.workers.is_empty() {
-            lines.push(Line::styled(
-                "  no workers yet; start one with: trantor spawn ID --spec FILE",
-                DIM,
-            ));
-            return (Vec::new(), lines, at);
+            let empty = "  no workers yet; start one with: trantor spawn ID --spec FILE";
+            return (Vec::new(), vec![Line::styled(empty, DIM)], 0);
         }
         let many = self
             .workers
             .iter()
             .any(|w| w.project_id != self.workers[0].project_id);
-        let widest = |get: fn(&Worker) -> usize| self.workers.iter().map(get).max().unwrap_or(0);
-        let name_w = widest(|w| w.name.chars().count()).max(4);
-        let project_w = widest(|w| w.project.chars().count()).max(7);
-        let state_w = widest(|w| w.state().chars().count()).max(5);
-        let model_w = widest(|w| w.model.chars().count()).max(5);
-        let pr_w = widest(|w| w.pr().chars().count());
-        let pr_w = if pr_w > 0 { pr_w.max(2) } else { 0 };
-        let mut header = String::from("  ");
-        if many {
-            header += &format!("{:<project_w$}  ", "PROJECT");
-        }
-        header += &format!(
-            "{:<name_w$}  {:<state_w$}  {:>4}  {:<5}  {:<model_w$}  ",
-            "NAME", "STATE", "AGE", "ROUND", "MODEL"
-        );
-        if pr_w > 0 {
-            header += &format!("{:<pr_w$}  ", "PR");
-        }
-        header += "NOTE";
         let here: Option<i64> = self.row_at().and_then(|id| id.parse().ok());
         let t = now();
+        let mut items = Vec::new();
         let mut show = true;
         for (i, w) in self.workers.iter().enumerate() {
             let g = worker_group(w);
             if i == 0 || worker_group(&self.workers[i - 1]) != g {
                 let n = self.workers.iter().filter(|o| worker_group(o) == g).count();
-                if !lines.is_empty() {
-                    lines.push(Line::raw(""));
-                }
-                show = self.heading(&mut lines, &mut at, g, WORKER_GROUPS[g], n);
+                show = self.heading(&mut items, g, WORKER_GROUPS[g], n, true);
             }
             if !show {
                 continue;
             }
-            let on = here == Some(w.id);
-            if on {
-                at = lines.len();
-            }
-            let state = w.state();
-            let mut spans = vec![Span::raw(if on { "› " } else { "  " })];
-            if many {
-                spans.push(Span::styled(format!("{:<project_w$}  ", w.project), DIM));
-            }
-            spans.push(Span::styled(
-                format!("{:<name_w$}  ", w.name),
-                if on { BOLD } else { Style::new() },
-            ));
-            spans.push(Span::styled(
-                format!("{state:<state_w$}  "),
-                Style::new().fg(color(&state)),
-            ));
-            spans.push(Span::styled(
-                format!(
-                    "{:>4}  {:<5}  {:<model_w$}  ",
-                    age(t - w.updated_at),
-                    format!("r{}", w.round),
-                    w.model
-                ),
-                DIM,
-            ));
-            if pr_w > 0 {
-                let pr = w.pr();
-                spans.push(Span::styled(
-                    format!("{pr:<pr_w$}  "),
-                    Style::new().fg(pr_color(&pr)),
-                ));
-            }
-            let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-            spans.push(Span::raw(clip(&w.note, width.saturating_sub(used + 1))));
-            lines.push(Line::from(spans));
+            items.push(Item::Row(Cells {
+                on: here == Some(w.id),
+                mark: mark(w),
+                project: if many { w.project.clone() } else { String::new() },
+                label: label(w).to_string(),
+                title: self.title(w).to_string(),
+                tag: reason(w),
+                round: round(w),
+                age: age(t - w.updated_at),
+                detail: detail(w),
+            }));
         }
-        (vec![Line::styled(header, DIM), rule(width)], lines, at)
+        table(items, width, Some(["TASK", "", "LATEST"]))
+    }
+
+    fn title<'a>(&'a self, w: &'a Worker) -> &'a str {
+        if !w.title.is_empty() || w.task.is_empty() {
+            return &w.title;
+        }
+        self.issues
+            .iter()
+            .find(|i| i.tracker_id == w.tracker_id && i.issue.key == w.task)
+            .map(|i| i.issue.title.as_str())
+            .unwrap_or_default()
+    }
+
+    fn today_title<'a>(&'a self, r: &'a TodayRow) -> &'a str {
+        match (&r.issue, &r.worker) {
+            (Some(i), _) => &i.issue.title,
+            (None, Some(w)) => self.title(w),
+            (None, None) => "",
+        }
     }
 
     fn issue_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
-        let mut lines = Vec::new();
-        let mut at = 0;
         if self.issues.is_empty() {
-            lines.push(Line::styled(
-                "  no issues yet; connect a tracker with: trantor tracker add, then trantor link KEY",
-                DIM,
-            ));
-            return (Vec::new(), lines, at);
+            let empty = "  no issues yet; connect a tracker with: trantor tracker add, then trantor link KEY";
+            return (Vec::new(), vec![Line::styled(empty, DIM)], 0);
         }
-        let widest = |get: fn(&IssueRow) -> usize| self.issues.iter().map(get).max().unwrap_or(0);
-        let key_w = widest(|i| i.issue.key.chars().count()).max(3);
-        let status_w = widest(|i| i.issue.status.chars().count()).max(6);
-        let project_w = widest(|i| i.project.chars().count()).max(7);
         let many = self.issues.iter().any(|i| i.project != self.issues[0].project);
-        let middle = |status: &str, project: &str| {
-            if many {
-                format!("  {status:<status_w$}  {project:<project_w$}  ")
-            } else {
-                format!("  {status:<status_w$}  ")
-            }
-        };
-        // The ticket's own status already says where it stands; a worker
-        // that has closed adds nothing, so only an open one is shown.
         let open = |i: &IssueRow| worker_for(&self.everyone, i).filter(|w| w.status != "closed");
-        let pr_w = self
-            .issues
-            .iter()
-            .filter_map(|i| open(i).map(|w| w.pr().chars().count()))
-            .max()
-            .unwrap_or(0);
-        let pr_col = if pr_w > 0 { pr_w.max(2) + 2 } else { 0 };
-        let worker_w = self
-            .issues
-            .iter()
-            .filter_map(|i| open(i).map(|w| w.state().chars().count()))
-            .max()
-            .unwrap_or(0)
-            .max(6);
-        let room = width.saturating_sub(key_w + worker_w + pr_col + 5 + middle("", "").chars().count());
-        let header = Line::styled(
-            format!(
-                "  {:<key_w$}  {:<room$}{}{:<worker_w$}{}",
-                "KEY",
-                "TITLE",
-                middle("STATUS", "PROJECT"),
-                "WORKER",
-                if pr_w > 0 { "  PR" } else { "" }
-            ),
-            DIM,
-        );
         let here = self.row_at();
+        let mut items = Vec::new();
         let mut show = true;
         for (n, i) in self.issues.iter().enumerate() {
             let g = issue_group(i);
             if n == 0 || issue_group(&self.issues[n - 1]) != g {
                 let count = self.issues.iter().filter(|o| issue_group(o) == g).count();
-                if !lines.is_empty() {
-                    lines.push(Line::raw(""));
-                }
-                show = self.heading(&mut lines, &mut at, g, ISSUE_GROUPS[g], count);
+                show = self.heading(&mut items, g, ISSUE_GROUPS[g], count, true);
             }
             if !show {
                 continue;
             }
-            let on = here == Some(issue_id(i).as_str());
-            if on {
-                at = lines.len();
-            }
-            let worker = open(i).map(|w| w.state()).unwrap_or_default();
-            let pr = open(i).map(|w| w.pr()).unwrap_or_default();
-            let mut spans = vec![
-                Span::raw(if on { "› " } else { "  " }),
-                Span::styled(format!("{:<key_w$}  ", i.issue.key), DIM),
-                Span::styled(
-                    format!("{:<room$}", clip(&i.issue.title, room)),
-                    if on { BOLD } else { Style::new() },
-                ),
-                Span::styled(middle(&i.issue.status, &i.project), DIM),
-                Span::styled(format!("{worker:<worker_w$}"), Style::new().fg(color(&worker))),
-            ];
-            if pr_w > 0 {
-                spans.push(Span::styled(format!("  {pr}"), Style::new().fg(pr_color(&pr))));
-            }
-            lines.push(Line::from(spans));
+            let w = open(i);
+            items.push(Item::Row(Cells {
+                on: here == Some(issue_id(i).as_str()),
+                mark: w.map(mark).unwrap_or_else(no_mark),
+                project: if many { i.project.clone() } else { String::new() },
+                label: i.issue.key.clone(),
+                title: i.issue.title.clone(),
+                tag: self.tag(w, Some(i)),
+                round: w.map(round).unwrap_or_default(),
+                age: String::new(),
+                detail: w.map(detail).unwrap_or_default(),
+            }));
         }
-        (vec![header, rule(width)], lines, at)
+        table(items, width, Some(["KEY", "STATUS", "LATEST"]))
+    }
+
+    fn tag(&self, w: Option<&Worker>, i: Option<&IssueRow>) -> Span<'static> {
+        match (w, i) {
+            (Some(w), _) if worker_group(w) == 0 => reason(w),
+            (_, Some(i)) if says_more(&i.issue.status, &i.issue.category) => {
+                Span::styled(i.issue.status.clone(), DIM)
+            }
+            _ => Span::raw(""),
+        }
     }
 
     fn today_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
         let count = |g: usize| self.today.iter().filter(|r| r.group == g).count();
-        let mut header = Line::from(vec![
-            Span::styled(format!("  {}   ", self.day), BOLD),
-            Span::styled(
-                format!(
-                    "{} ready · {} need you · {} in progress · {} up next · {} done",
-                    count(READY),
-                    count(NEEDS_YOU),
-                    count(IN_PROGRESS),
-                    count(UP_NEXT),
-                    count(DONE_LATELY)
-                ),
-                DIM,
-            ),
-        ]);
-        let fill = "─".repeat(width.saturating_sub(header.width() + 1));
+        let mut header = Line::from(Span::styled(format!("  {}", self.day), BOLD));
+        let fill = "─".repeat(width.saturating_sub(header.width() + 2));
         header.spans.push(Span::styled(format!(" {fill}"), DIM));
-        let label = |r: &TodayRow| match (&r.issue, &r.worker) {
-            (Some(i), _) => i.issue.key.clone(),
-            (None, Some(w)) => w.name.clone(),
-            (None, None) => String::new(),
-        };
-        let project = |r: &TodayRow| match (&r.issue, &r.worker) {
-            (Some(i), _) => i.project.clone(),
-            (None, Some(w)) => w.project.clone(),
-            (None, None) => String::new(),
-        };
-        let label_w = self.today.iter().map(|r| label(r).chars().count()).max().unwrap_or(0);
-        let project_w = self.today.iter().map(|r| project(r).chars().count()).max().unwrap_or(0);
-        let many = self.today.iter().any(|r| project(r) != project(&self.today[0]));
-        let project_w = if many { project_w + 2 } else { 0 };
-        let pr = |r: &TodayRow| r.worker.as_ref().map(Worker::pr).unwrap_or_default();
-        let pr_w = self.today.iter().map(|r| pr(r).chars().count()).max().unwrap_or(0);
-        let pr_col = if pr_w > 0 { pr_w + 2 } else { 0 };
-        let state = |r: &TodayRow| match &r.worker {
-            Some(w) => w.state(),
-            None => r.issue.as_ref().map(|i| i.issue.status.clone()).unwrap_or_default(),
-        };
-        let state_w = self.today.iter().map(|r| state(r).chars().count().min(12)).max().unwrap_or(0);
-        let room = width.saturating_sub(label_w + project_w + pr_col + state_w + 13);
+        let many = self
+            .today
+            .iter()
+            .any(|r| today_project(r) != today_project(&self.today[0]));
         let t = now();
         let here = self.row_at();
-        let mut lines = Vec::new();
-        let mut at = 0;
+        let mut items = Vec::new();
         for (g, name) in TODAY_GROUPS.iter().enumerate() {
-            if !self.heading(&mut lines, &mut at, g, name, count(g)) {
+            if !self.heading(&mut items, g, name, count(g), false) {
                 continue;
             }
             for r in self.today.iter().filter(|r| r.group == g) {
-                let on = here == Some(r.id().as_str());
-                if on {
-                    at = lines.len();
-                }
-                let title = match (&r.issue, &r.worker) {
-                    (Some(i), _) => i.issue.title.as_str(),
-                    (None, Some(w)) => w.note.as_str(),
-                    (None, None) => "",
-                };
-                let state = state(r);
-                let style = match &r.worker {
-                    Some(_) => Style::new().fg(color(&state)),
-                    None => DIM,
-                };
-                let since = match (&r.worker, &r.issue) {
+                let w = r.worker.as_ref();
+                let since = match (w, &r.issue) {
                     (Some(w), _) => age(t - w.updated_at),
                     (None, Some(i)) if g == DONE_LATELY => age(t - i.done_at),
                     _ => String::new(),
                 };
-                let mut spans = vec![
-                    Span::raw(if on { "› " } else { "  " }),
-                    Span::styled(format!("{:<label_w$}  ", label(r)), DIM),
-                    Span::styled(
-                        format!("{:<room$}", clip(title, room)),
-                        if on { BOLD } else { Style::new() },
-                    ),
-                    Span::styled(format!("  {:<state_w$}  ", clip(&state, 12)), style),
-                    Span::styled(format!("{since:>4}"), DIM),
-                ];
-                if pr_w > 0 {
-                    let pr = pr(r);
-                    spans.push(Span::styled(
-                        format!("  {pr:<pr_w$}"),
-                        Style::new().fg(pr_color(&pr)),
-                    ));
-                }
-                if many {
-                    spans.push(Span::styled(format!("  {}", project(r)), DIM));
-                }
-                lines.push(Line::from(spans));
+                items.push(Item::Row(Cells {
+                    on: here == Some(r.id().as_str()),
+                    mark: w.map(mark).unwrap_or_else(no_mark),
+                    project: if many { today_project(r).to_string() } else { String::new() },
+                    label: today_label(r),
+                    title: self.today_title(r).to_string(),
+                    tag: self.tag(w, r.issue.as_ref()),
+                    round: w.map(round).unwrap_or_default(),
+                    age: since,
+                    detail: w.map(detail).unwrap_or_default(),
+                }));
             }
         }
+        let (_, lines, at) = table(items, width, None);
         (vec![header], lines, at)
     }
 
-    fn heading(&self, lines: &mut Vec<Line<'static>>, at: &mut usize, group: usize, name: &str, count: usize) -> bool {
+    fn heading(&self, items: &mut Vec<Item>, group: usize, name: &'static str, count: usize, gap: bool) -> bool {
         let fold = self.fold(self.view, group, count);
-        let on = self.group_at() == Some(group);
-        if on {
-            *at = lines.len();
+        if gap && !items.is_empty() {
+            items.push(Item::Gap);
         }
-        let mark = match fold {
-            Some(true) => "▾ ",
-            Some(false) => "▸ ",
-            None => "",
-        };
-        lines.push(Line::from(vec![
-            Span::raw(if on { "› " } else { "  " }),
-            Span::styled(mark, DIM),
-            Span::styled(name.to_string(), BOLD),
-            Span::styled(format!(" {count}"), DIM),
-        ]));
+        items.push(Item::Head {
+            on: self.group_at() == Some(group),
+            fold,
+            name,
+            count,
+        });
         fold != Some(false)
     }
 
@@ -927,10 +1027,7 @@ impl Board {
             .map(|(s, v)| s.shown(v.as_deref()))
             .collect();
         let value_w = shown.iter().map(|v| v.chars().count()).max().unwrap_or(0).max(5);
-        let header = Line::styled(
-            format!("  {:<label_w$}  {:<value_w$}  {:<9}  CHOICES", "SETTING", "VALUE", ""),
-            DIM,
-        );
+        let key_w = settings::ALL.iter().map(|s| s.key.len()).max().unwrap_or(0);
         let choices: Vec<String> = settings::ALL
             .iter()
             .map(|s| match s.choices {
@@ -939,21 +1036,34 @@ impl Board {
                 choices => choices.join(" · "),
             })
             .collect();
-        let choices_w = choices.iter().map(|c| c.chars().count()).max().unwrap_or(0);
+        let choices_w = choices.iter().map(|c| c.chars().count()).max().unwrap_or(0).max(7);
+        let room = width.saturating_sub(label_w + value_w + 9 + 9);
+        let show_key = choices_w + 2 + key_w <= room;
+        let choices_w = choices_w.min(room);
+        let mut head = format!(
+            "  {:<label_w$}  {:<value_w$}  {:<9}  {:<choices_w$}",
+            "SETTING", "VALUE", "", "CHOICES"
+        );
+        if show_key {
+            head += "  KEY";
+        }
         let mut lines = Vec::new();
         for (i, (s, value)) in settings::ALL.iter().zip(&shown).enumerate() {
             let on = i == self.setting_at;
-            let choices = &choices[i];
             let unset = self.settings.get(i).is_none_or(Option::is_none);
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::raw(if on { "› " } else { "  " }),
                 Span::styled(format!("{:<label_w$}  ", s.label), if on { BOLD } else { Style::new() }),
                 Span::raw(format!("{value:<value_w$}  ")),
                 Span::styled(format!("{:<9}  ", if unset { "(default)" } else { "" }), DIM),
-                Span::styled(format!("{choices:<choices_w$}  {}", s.key), DIM),
-            ]));
+                Span::styled(format!("{:<choices_w$}", clip(&choices[i], choices_w)), DIM),
+            ];
+            if show_key {
+                spans.push(Span::styled(format!("  {}", s.key), DIM));
+            }
+            lines.push(lit(spans, on, width));
         }
-        (vec![header, rule(width)], lines, self.setting_at)
+        (vec![Line::styled(head, DIM), rule(width)], lines, self.setting_at)
     }
 
     fn draw(&self, f: &mut Frame) {
@@ -968,40 +1078,40 @@ impl Board {
         let tab = |view: View, label: &'static str| {
             Span::styled(label, if self.view == view { BOLD } else { DIM })
         };
+        let tabs = Line::from(vec![
+            Span::styled(" trantor   ", BOLD),
+            tab(View::Workers, "Workers"),
+            Span::raw("  "),
+            tab(View::Issues, "Issues"),
+            Span::raw("  "),
+            tab(View::Today, "Today"),
+            Span::raw("  "),
+            tab(View::Settings, "Settings"),
+        ]);
+        let room = (head.width as usize).saturating_sub(tabs.width() + 2);
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" trantor   ", BOLD),
-                tab(View::Workers, "1 Workers"),
-                Span::raw("   "),
-                tab(View::Issues, "2 Issues"),
-                Span::raw("   "),
-                tab(View::Today, "3 Today"),
-                Span::raw("   "),
-                tab(View::Settings, "4 Settings"),
-            ]))
-            .block(Block::new().borders(Borders::BOTTOM).border_style(DIM)),
+            Paragraph::new(tabs).block(Block::new().borders(Borders::BOTTOM).border_style(DIM)),
             head,
         );
         let count = |g: usize| self.workers.iter().filter(|w| worker_group(w) == g).count();
-        let mut summary = vec![
-            Span::styled("● ", Style::new().fg(Color::Cyan)),
-            Span::raw(format!("{} working", count(1))),
-        ];
-        if count(0) > 0 {
-            summary.push(Span::styled(
-                format!(
-                    " · {} need{} you",
-                    count(0),
-                    if count(0) == 1 { "s" } else { "" }
-                ),
-                Style::new().fg(Color::Yellow),
-            ));
+        let summary = |long: bool| {
+            let mut spans = vec![
+                Span::styled("● ", Style::new().fg(Color::Cyan)),
+                Span::raw(if long { format!("{} working", count(1)) } else { count(1).to_string() }),
+            ];
+            if count(0) > 0 {
+                spans.push(Span::styled("  ▲ ", Style::new().fg(Color::Yellow)));
+                spans.push(Span::styled(
+                    if long { format!("{} needs you", count(0)) } else { count(0).to_string() },
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
+            spans.push(Span::raw(" "));
+            Line::from(spans)
+        };
+        if let Some(line) = [summary(true), summary(false)].into_iter().find(|l| l.width() <= room) {
+            f.render_widget(Paragraph::new(line).alignment(Alignment::Right), head);
         }
-        summary.push(Span::raw(" "));
-        f.render_widget(
-            Paragraph::new(Line::from(summary)).alignment(Alignment::Right),
-            head,
-        );
 
         let (header, lines, at) = match self.view {
             View::Workers => self.worker_lines(list.width as usize),
@@ -1026,10 +1136,10 @@ impl Board {
                 let mut spans = vec![Span::raw(if self.flash.is_empty() { String::new() } else { format!(" {} ·", self.flash) })];
                 spans.extend(self.hints(
                     match view {
-                        View::Workers => " enter focus · t tell · x close · a closed · tab issues · q quit",
-                        View::Issues => " enter start/focus · o open · s sync · t tell · x close · tab today · q quit",
-                        View::Today => " enter focus/start · o open · t tell · x close · tab settings · q quit",
-                        View::Settings => " ←/→ change · enter next/edit · tab workers · q quit",
+                        View::Workers => " enter focus · t tell · x close · a closed · 1-4 views · q quit",
+                        View::Issues => " enter start/focus · o open · s sync · t tell · x close · 1-4 views · q quit",
+                        View::Today => " enter focus/start · o open · t tell · x close · 1-4 views · q quit",
+                        View::Settings => " ←/→ change · enter next/edit · 1-4 views · q quit",
                     },
                 ));
                 Line::from(spans)
@@ -1051,19 +1161,90 @@ impl Board {
         f.render_widget(Paragraph::new(footer), foot);
     }
 
+    fn group_preview(&self, g: usize) -> (String, Vec<Line<'static>>) {
+        let (names, rows): (&[&str], Vec<(String, String, Span<'static>)>) = match self.view {
+            View::Workers => (
+                &WORKER_GROUPS,
+                self.workers
+                    .iter()
+                    .filter(|w| worker_group(w) == g)
+                    .map(|w| (label(w).to_string(), self.title(w).to_string(), detail(w)))
+                    .collect(),
+            ),
+            View::Issues => (
+                &ISSUE_GROUPS,
+                self.issues
+                    .iter()
+                    .filter(|i| issue_group(i) == g)
+                    .map(|i| (i.issue.key.clone(), i.issue.title.clone(), Span::raw("")))
+                    .collect(),
+            ),
+            View::Today => (
+                &TODAY_GROUPS,
+                self.today
+                    .iter()
+                    .filter(|r| r.group == g)
+                    .map(|r| {
+                        let detail = r.worker.as_ref().map(detail).unwrap_or_default();
+                        (today_label(r), self.today_title(r).to_string(), detail)
+                    })
+                    .collect(),
+            ),
+            View::Settings => return (String::new(), Vec::new()),
+        };
+        let title = match self.fold(self.view, g, rows.len()) {
+            Some(true) => format!(" {} · enter folds ", names[g]),
+            Some(false) => format!(" {} · enter opens ", names[g]),
+            None => format!(" {} ", names[g]),
+        };
+        let label_w = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+        let title_w = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0).min(48);
+        let lines = rows
+            .into_iter()
+            .map(|(label, title, detail)| {
+                Line::from(vec![
+                    Span::styled(format!("  {label:<label_w$}  "), DIM),
+                    Span::raw(format!("{:<title_w$}  ", clip(&title, title_w))),
+                    Span::styled(detail.content, DIM),
+                ])
+            })
+            .collect();
+        (title, lines)
+    }
+
     fn draw_preview(&self, f: &mut Frame, area: Rect) {
+        let edge = |title: String| Block::new().borders(Borders::TOP).border_style(DIM).title(title);
+        if let Some(g) = self.group_at() {
+            let (title, lines) = self.group_preview(g);
+            f.render_widget(Paragraph::new(lines).block(edge(title)), area);
+            return;
+        }
         let subject = self.subject();
         let title = match (subject, self.issue()) {
-            (Some(w), _) if w.branch.is_empty() => format!(" {} · {} ", w.name, w.cwd),
-            (Some(w), _) => format!(" {} · {} ", w.name, w.branch),
+            (Some(w), _) => {
+                let model = format!("{} {}", short_model(&w.model), w.effort);
+                let mut parts = vec![label(w).to_string()];
+                if !w.branch.is_empty() {
+                    parts.push(w.branch.clone());
+                }
+                if !model.trim().is_empty() {
+                    parts.push(model.trim().to_string());
+                }
+                parts.push(format!("round {}", w.round));
+                if w.branch.is_empty() && w.cwd != w.root {
+                    let home = env::var("HOME").unwrap_or_default();
+                    match w.cwd.strip_prefix(&home).filter(|_| !home.is_empty()) {
+                        Some(rest) => parts.push(format!("~{rest}")),
+                        None => parts.push(w.cwd.clone()),
+                    }
+                }
+                format!(" {} ", parts.join(" · "))
+            }
             (None, Some(i)) if i.issue.category == "done" => format!(" {} · done ", i.issue.key),
             (None, Some(i)) => format!(" {} · no worker; enter starts one ", i.issue.key),
             _ => String::new(),
         };
-        let block = Block::new()
-            .borders(Borders::TOP)
-            .border_style(DIM)
-            .title(title);
+        let block = edge(title);
         let room = block.inner(area).height as usize;
         let text = match subject {
             Some(w) if w.id == self.preview.0 => self.preview.1.trim_end(),

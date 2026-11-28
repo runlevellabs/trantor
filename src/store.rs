@@ -113,13 +113,15 @@ CREATE TABLE settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+", "
+ALTER TABLE workers ADD COLUMN title TEXT NOT NULL DEFAULT '';
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
     w.effort, w.cwd, w.branch, w.backend, w.session, w.window, w.pane, w.status, \
     w.report_status, w.round, w.quiet_secs, w.screen_hash, w.screen_since, w.quiet_reported, \
     w.env, w.spawned_at, w.updated_at, w.activity, w.note, w.task, w.tracker_id, \
-    w.pr_number, w.pr_url, w.pr_state, w.pr_draft, w.pr_head, w.pr_checks, w.pr_told";
+    w.pr_number, w.pr_url, w.pr_state, w.pr_draft, w.pr_head, w.pr_checks, w.pr_told, w.title";
 
 pub fn home() -> PathBuf {
     if let Some(dir) = env::var_os("TRANTOR_HOME") {
@@ -235,6 +237,7 @@ pub struct Worker {
     pub pr_head: String,
     pub pr_checks: String,
     pub pr_told: i64,
+    pub title: String,
 }
 
 impl Worker {
@@ -283,6 +286,7 @@ pub struct NewWorker<'a> {
     pub env: &'a str,
     pub task: &'a str,
     pub tracker_id: i64,
+    pub title: &'a str,
 }
 
 pub struct TrackerRow {
@@ -511,9 +515,9 @@ impl Store {
         self.conn.execute(
             "INSERT INTO workers (project_id, name, provider, model, effort, cwd, branch, backend, \
              session, window, pane, status, quiet_secs, screen_since, env, spawned_at, updated_at, \
-             task, tracker_id) \
+             task, tracker_id, title) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'working', ?12, ?13, ?14, ?13, ?13, \
-             ?15, ?16)",
+             ?15, ?16, ?17)",
             params![
                 w.project_id,
                 w.name,
@@ -530,7 +534,8 @@ impl Store {
                 t,
                 w.env,
                 w.task,
-                w.tracker_id
+                w.tracker_id,
+                w.title
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -853,5 +858,6 @@ fn worker_from(r: &Row) -> rusqlite::Result<Worker> {
         pr_head: r.get(32)?,
         pr_checks: r.get(33)?,
         pr_told: r.get(34)?,
+        title: r.get(35)?,
     })
 }
