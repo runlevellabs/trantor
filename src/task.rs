@@ -282,9 +282,8 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
     let id = key.to_lowercase();
     if let Some(w) = store.worker(project.id, &id)? {
         if w.status != "closed" {
-            worker::focus(&w)?;
-            println!("{key} already has a worker ({}); jumped to its tab", w.state());
-            return Ok(());
+            println!("{key} already has a worker ({})", w.state());
+            return worker::focus(&w);
         }
         store.archive(w.id)?;
     }
