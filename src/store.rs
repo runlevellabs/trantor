@@ -115,6 +115,13 @@ CREATE TABLE settings (
 );
 ", "
 ALTER TABLE workers ADD COLUMN title TEXT NOT NULL DEFAULT '';
+", "
+CREATE TABLE project_settings (
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (project_id, key)
+);
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
@@ -463,6 +470,32 @@ impl Store {
             None => self
                 .conn
                 .execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+        Ok(())
+    }
+
+    pub fn project_setting(&self, project_id: i64, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                params![project_id, key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_project_setting(&self, project_id: i64, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(value) => self.conn.execute(
+                "INSERT INTO project_settings (project_id, key, value) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (project_id, key) DO UPDATE SET value = ?3",
+                params![project_id, key, value],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                params![project_id, key],
+            )?,
         };
         Ok(())
     }

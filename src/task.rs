@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::git::git;
 use crate::project::Project;
+use crate::settings;
 use crate::store::{IssueRow, Link, Store, Worker};
 use crate::tracker::{self, Account, Detail, Rejected, Stage, Tracker};
 use crate::util::{read_secret, run, table, which};
@@ -169,31 +170,79 @@ pub fn issues(store: &Store, project: Option<&Project>, json: bool) -> Result<()
     Ok(())
 }
 
-fn spec(d: &Detail, project: &Project, branch: &str) -> String {
+struct Workflow {
+    skills: Vec<String>,
+    instructions: String,
+    pr: bool,
+}
+
+impl Workflow {
+    fn of(store: &Store, project_id: i64) -> Result<Workflow> {
+        let get = |key| settings::get_in(store, Some(project_id), key);
+        Ok(Workflow {
+            skills: settings::skills(&get("ticket.skills")?).map(String::from).collect(),
+            instructions: get("ticket.instructions")?.trim().to_string(),
+            pr: get("ticket.delivery")? == "pr",
+        })
+    }
+}
+
+fn spec(d: &Detail, project: &Project, branch: &str, flow: &Workflow) -> String {
     let i = &d.issue;
+    let key = &i.key;
     let description = match d.description.trim() {
         "" => "(the ticket has no description)",
         text => text,
     };
-    format!(
+    let mut text = format!(
         "TASK: {key}: {title}\n\n\
          TICKET: {url}\n\
          TYPE: {kind}\n\n\
          DESCRIPTION (the ticket's own text):\n{description}\n\n\
          CONTEXT: You are in a git worktree of {project} on branch `{branch}`. Read the \
-         project's AGENTS.md or CLAUDE.md first and follow it.\n\
-         SCOPE: This repository. Change only what the ticket needs.\n\
-         SUCCESS CRITERIA: The ticket is satisfied and the project's own checks pass. Name \
-         the checks you ran in the report.\n\
-         CONSTRAINTS: Commit your work on this branch; start each commit subject with \
-         \"{key}\". Do not push and do not open a pull request. Surgical changes; match the \
-         existing style; no new dependencies unless the ticket asks for one.\n",
-        key = i.key,
+         project's AGENTS.md or CLAUDE.md first and follow it.\n",
         title = i.title,
         url = i.url,
         kind = i.kind,
         project = project.name,
-    )
+    );
+    if !flow.instructions.is_empty() {
+        text += &format!(
+            "PROJECT INSTRUCTIONS (the project's standing instructions for every ticket):\n{}\n",
+            flow.instructions
+        );
+    }
+    if !flow.skills.is_empty() {
+        text += &format!(
+            "SKILLS: Take the ticket to completion with these skills, in this order: {}. \
+             Invoke each one yourself when its turn comes; nobody will type it for you.\n",
+            flow.skills.join(", ")
+        );
+    }
+    text += "SCOPE: This repository. Change only what the ticket needs.\n";
+    if flow.pr {
+        text += &format!(
+            "SUCCESS CRITERIA: The ticket is satisfied, the project's own checks pass and its \
+             pull request is green. Name the checks you ran in the report.\n\
+             CONSTRAINTS: Commit your work on this branch; start each commit subject with \
+             \"{key}\". Surgical changes; match the existing style; no new dependencies unless \
+             the ticket asks for one.\n\
+             DELIVERY: Push your branch and open a pull request for it. Stay with the pull \
+             request until its checks pass and every automatic review is answered: fix what \
+             fails or what a review rightly finds, push again, and reply to each review comment. \
+             Do not merge it unless the ticket says so. Once it is green, report DONE with the \
+             pull request's URL.\n"
+        );
+    } else {
+        text += &format!(
+            "SUCCESS CRITERIA: The ticket is satisfied and the project's own checks pass. Name \
+             the checks you ran in the report.\n\
+             CONSTRAINTS: Commit your work on this branch; start each commit subject with \
+             \"{key}\". Do not push and do not open a pull request. Surgical changes; match the \
+             existing style; no new dependencies unless the ticket asks for one.\n"
+        );
+    }
+    text
 }
 
 pub struct StartOpts {
@@ -289,6 +338,7 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
     }
     project.carry_over(store)?;
 
+    let flow = Workflow::of(store, project.id)?;
     let client = client(store, link.tracker_id)?;
     let detail = client.get(&key)?;
     let branch = format!("trantor/{key}");
@@ -303,7 +353,7 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
             permission: o.permission,
             command: o.command,
             spec: None,
-            spec_text: Some(spec(&detail, &project, &branch)),
+            spec_text: Some(spec(&detail, &project, &branch, &flow)),
             cwd: None,
             worktree: true,
             branch: Some(branch),
@@ -331,13 +381,22 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
 }
 
 pub fn pulls(store: &Store) -> Result<()> {
-    if which("gh").is_none() {
-        return Ok(());
-    }
+    let gh = which("gh").is_some();
     let mut on_github: HashMap<String, bool> = HashMap::new();
     let mut failed = Vec::new();
-    for w in store.workers(None)? {
+    for mut w in store.workers(None)? {
         if w.branch.is_empty() || w.status == "closed" {
+            continue;
+        }
+        // A skill may create or rename the branch; the worktree knows which one is real.
+        if let Ok(now_on) = git(Path::new(&w.cwd), &["branch", "--show-current"])
+            && !now_on.is_empty()
+            && now_on != w.branch
+        {
+            store.update_screen(w.id, &[("branch", &now_on)])?;
+            w.branch = now_on;
+        }
+        if !gh {
             continue;
         }
         let hosted = *on_github.entry(w.root.clone()).or_insert_with(|| {
