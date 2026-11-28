@@ -118,6 +118,16 @@ shorter than an Atlassian token; pass the token as shown instead.
 Extra rules for every worker go in `~/.config/cogitor/protocol.md`; cogitor
 appends them to each spec.
 
+Variables every worker in a project should get go in the project's defaults.
+`<root>` in a value becomes the project root, so worktrees can share one build
+directory. `--env KEY=VALUE` on `spawn` or `start` wins over a default.
+
+```sh
+cogitor env set 'CARGO_TARGET_DIR=<root>/target'
+cogitor env                     # list the defaults
+cogitor env unset CARGO_TARGET_DIR
+```
+
 ## Develop
 
 Read `AGENTS.md` first. There are no unit tests; `scripts/e2e` drives a real
