@@ -131,8 +131,8 @@ pub fn run() -> Result<()> {
     }
 }
 
-// Tracker calls go over the network, so they get their own thread and store
-// connection; a slow tracker must not delay worker events.
+// Tracker and gh calls go over the network, so they get their own thread and
+// store connection; a slow tracker must not delay worker events.
 fn track() {
     let Ok(store) = Store::open() else {
         return;
@@ -143,6 +143,9 @@ fn track() {
         .filter(|&n| n > 0)
         .map_or(TRACK_EVERY, Duration::from_secs);
     loop {
+        if let Err(e) = task::pulls(&store) {
+            eprintln!("{} pull requests: {e:#}", now());
+        }
         if let Err(e) = task::sync(&store).and_then(|_| task::close_out(&store)) {
             eprintln!("{} tracker: {e:#}", now());
         }

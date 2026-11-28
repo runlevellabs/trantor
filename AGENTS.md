@@ -54,7 +54,7 @@ src/agent.rs      how each agent CLI is launched
 src/cleanup.rs    worktree, branch and state cleanup
 src/daemon.rs     background loop that turns reports and pane state into events
 src/tracker.rs    the Tracker trait and the Jira client
-src/task.rs       tracker commands, starting a worker on a ticket, close-out
+src/task.rs       tracker commands, starting a worker on a ticket, pull requests, close-out
 src/hook.rs       state changes reported by agent CLI hooks
 src/skill.rs      the orchestrator skill compiled into the binary
 src/board.rs      the board TUI
