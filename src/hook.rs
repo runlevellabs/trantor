@@ -51,6 +51,12 @@ pub fn run() -> Result<()> {
             if worker::mark_reported(&store, &w)? || w.activity == "idle" {
                 return Ok(());
             }
+            if let Some(task) = pending(&event) {
+                return store.update(
+                    w.id,
+                    &[("activity", &"working"), ("note", &format!("waiting on {task}"))],
+                );
+            }
             store.transition(
                 w.id,
                 &[("activity", &"idle")],
@@ -60,4 +66,25 @@ pub fn run() -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+// Claude Code lists what will wake the session again: background tasks still
+// in flight and scheduled crons. A stop with either is a pause, not an end.
+fn pending(event: &Value) -> Option<String> {
+    let running = event["background_tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["status"].as_str().is_none_or(|s| s == "running" || s == "pending"));
+    if let Some(t) = running {
+        let what = ["description", "command", "id"]
+            .iter()
+            .find_map(|k| t[*k].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("a background task");
+        return Some(what.to_string());
+    }
+    event["session_crons"]
+        .as_array()
+        .filter(|c| !c.is_empty())
+        .map(|_| "a scheduled prompt".to_string())
 }
