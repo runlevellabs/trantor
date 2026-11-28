@@ -86,8 +86,17 @@ follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 `skills/cogitor/SKILL.md` is an agent skill that turns a Claude Code session
 into the command center: it starts workers, waits on them in the background,
 reviews their diffs, sends fix rounds and lands accepted work, and tells you
-what happened as it goes. Copy or link the `skills/cogitor` directory into
-your agent's skills directory to install it.
+what happened as it goes. The binary carries the skill, so the installed skill
+always matches the installed cogitor:
+
+```sh
+cogitor skill install                 # writes ~/.claude/skills/cogitor/SKILL.md
+cogitor skill install --dir ~/.agents/skills
+cogitor skill show                    # print it
+```
+
+`install` refuses to replace a skill file you changed; pass `--force` to
+replace it. Run it again after upgrading cogitor.
 
 ### Tickets
 

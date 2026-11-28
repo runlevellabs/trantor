@@ -56,6 +56,7 @@ src/daemon.rs     background loop that turns reports and pane state into events
 src/tracker.rs    the Tracker trait and the Jira client
 src/task.rs       tracker commands, starting a worker on a ticket, close-out
 src/hook.rs       state changes reported by agent CLI hooks
+src/skill.rs      the orchestrator skill compiled into the binary
 src/board.rs      the board TUI
 src/git.rs        git calls, argv only
 src/util.rs       time, paths, subprocess and table helpers
