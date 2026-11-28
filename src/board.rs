@@ -357,7 +357,7 @@ impl Board {
         (lines, at)
     }
 
-    fn issue_lines(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+    fn issue_lines(&self, width: usize) -> (Option<Line<'static>>, Vec<Line<'static>>, usize) {
         let mut lines = Vec::new();
         let mut at = 0;
         if self.issues.is_empty() {
@@ -365,12 +365,31 @@ impl Board {
                 "  no issues yet; connect a tracker with: cogitor tracker add, then cogitor link KEY",
                 DIM,
             ));
-            return (lines, at);
+            return (None, lines, at);
         }
         let widest = |get: fn(&IssueRow) -> usize| self.issues.iter().map(get).max().unwrap_or(0);
-        let key_w = widest(|i| i.issue.key.chars().count());
-        let status_w = widest(|i| i.issue.status.chars().count());
-        let project_w = widest(|i| i.project.chars().count());
+        let key_w = widest(|i| i.issue.key.chars().count()).max(3);
+        let status_w = widest(|i| i.issue.status.chars().count()).max(6);
+        let project_w = widest(|i| i.project.chars().count()).max(7);
+        let many = self.issues.iter().any(|i| i.project != self.issues[0].project);
+        let middle = |status: &str, project: &str| {
+            if many {
+                format!("  {status:<status_w$}  {project:<project_w$}  ")
+            } else {
+                format!("  {status:<status_w$}  ")
+            }
+        };
+        let room = width.saturating_sub(key_w + 14 + middle("", "").chars().count());
+        let header = Line::styled(
+            format!(
+                "  {:<key_w$}  {:<room$}{}{:<9}",
+                "KEY",
+                "TITLE",
+                middle("STATUS", "PROJECT"),
+                "WORKER"
+            ),
+            DIM,
+        );
         for (n, i) in self.issues.iter().enumerate() {
             let g = issue_group(i);
             if n == 0 || issue_group(&self.issues[n - 1]) != g {
@@ -381,14 +400,12 @@ impl Board {
             if on {
                 at = lines.len();
             }
+            // The ticket's own status already says where it stands; a worker
+            // that has closed adds nothing, so only an open one is shown.
             let worker = worker_for(&self.everyone, i)
+                .filter(|w| w.status != "closed")
                 .map(|w| w.state())
                 .unwrap_or_default();
-            let tail = format!(
-                "  {:<status_w$}  {:<project_w$}  {worker:<9}",
-                i.issue.status, i.project
-            );
-            let room = width.saturating_sub(key_w + 5 + tail.chars().count());
             lines.push(Line::from(vec![
                 Span::raw(if on { "› " } else { "  " }),
                 Span::styled(format!("{:<key_w$}  ", i.issue.key), DIM),
@@ -396,14 +413,11 @@ impl Board {
                     format!("{:<room$}", clip(&i.issue.title, room)),
                     if on { BOLD } else { Style::new() },
                 ),
-                Span::styled(
-                    format!("  {:<status_w$}  {:<project_w$}  ", i.issue.status, i.project),
-                    DIM,
-                ),
+                Span::styled(middle(&i.issue.status, &i.project), DIM),
                 Span::styled(format!("{worker:<9}"), Style::new().fg(color(&worker))),
             ]));
         }
-        (lines, at)
+        (Some(header), lines, at)
     }
 
     fn draw(&self, f: &mut Frame) {
@@ -448,9 +462,21 @@ impl Board {
             head,
         );
 
-        let (lines, at) = match self.view {
-            View::Workers => self.worker_lines(list.width as usize),
+        let (header, lines, at) = match self.view {
+            View::Workers => {
+                let (lines, at) = self.worker_lines(list.width as usize);
+                (None, lines, at)
+            }
             View::Issues => self.issue_lines(list.width as usize),
+        };
+        let list = match header {
+            Some(header) => {
+                let [top, rest] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(list);
+                f.render_widget(Paragraph::new(header), top);
+                rest
+            }
+            None => list,
         };
         let scroll = (at + 2).saturating_sub(list.height as usize);
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), list);
