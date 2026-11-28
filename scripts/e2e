@@ -47,6 +47,22 @@ EOF
 chmod +x "$T/bin/gh"
 export PATH="$T/bin:$PATH"
 
+# A stub claude: records its arguments, then behaves like the stub agent.
+cat > "$T/bin/claude" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$T/claude-\$COGITOR_WORKER.args"
+exec "$T/agent"
+EOF
+chmod +x "$T/bin/claude"
+
+# A stub opener for the board's o key: records the URL, opens nothing.
+export COGITOR_OPENER="$T/bin/opener"
+cat > "$COGITOR_OPENER" <<EOF
+#!/bin/sh
+printf '%s\n' "\$1" >> "$T/opened"
+EOF
+chmod +x "$COGITOR_OPENER"
+
 REPO="$T/repo"
 git init -q -b main "$REPO"
 cd "$REPO"
@@ -156,6 +172,47 @@ cog start --help | grep -q -- '--env' || fail "start takes --env"
 cog close envy > /dev/null
 ok "env"
 
+# settings: list, get, set, unset, and refusals that name the allowed values
+setting() { cog config | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
+[ "$(setting worker.effort)" = "high (default)" ] || fail "config lists the default" "$(cog config)"
+[ "$(setting open.target)" = "pr (default)" ] || fail "open.target defaults to pr"
+[ "$(setting workers.per_tab)" = "4 (default)" ] || fail "workers.per_tab defaults to 4"
+[ "$(cog config worker.provider)" = claude ] || fail "config KEY prints the default"
+has "worker.effort = xhigh" "$(cog config worker.effort xhigh)" "config KEY VALUE confirms"
+cog config worker.model claude-e2e-model > /dev/null
+[ "$(cog config worker.effort)" = xhigh ] || fail "config KEY prints the set value"
+[ "$(setting worker.effort)" = xhigh ] || fail "a set value is not marked default" "$(cog config)"
+rc cog config worker.effort extreme
+[ "$code" = 1 ] || fail "config refuses a bad value" "$out"
+has "medium, high, xhigh" "$out" "a bad value lists the allowed values"
+rc cog config workers.per_tab 9
+[ "$code" = 1 ] || fail "config refuses a count out of range" "$out"
+has "1 to 8" "$out" "a bad count names the range"
+rc cog config no.such.key 1
+[ "$code" = 1 ] || fail "config refuses an unknown key" "$out"
+has "worker.provider, worker.model, worker.effort, workers.per_tab, open.target" "$out" "an unknown key lists the keys"
+ok "config"
+
+# a worker spawned without flags gets the configured model and effort; a flag wins
+args() { tr '\n' ' ' < "$T/claude-$1.args"; }
+echo "TASK: settings" | cog spawn conf --env "PATH=$PATH" > /dev/null
+rc cog wait --for 30s conf
+has "conf DONE" "$out" "a claude worker on settings reports"
+has "--model claude-e2e-model --effort xhigh" "$(args conf)" "settings reach the agent CLI"
+[ "$(cog status --json | jq -r '.[] | select(.name == "conf") | "\(.model)/\(.effort)"')" = claude-e2e-model/xhigh ] \
+  || fail "status has the configured model and effort"
+echo "TASK: flags" | cog spawn flagged --model claude-flag-model --effort medium --env "PATH=$PATH" > /dev/null
+rc cog wait --for 30s flagged
+has "--model claude-flag-model --effort medium" "$(args flagged)" "flags win over settings"
+has "worker.model = provider default (default)" "$(cog config --unset worker.model)" "config --unset restores the default"
+[ -z "$(cog config worker.model)" ] || fail "an unset model is empty"
+cog config --unset worker.effort > /dev/null
+echo "TASK: defaults" | COGITOR_CLAUDE_MODEL=claude-env-model cog spawn plain --env "PATH=$PATH" > /dev/null
+rc cog wait --for 30s plain
+has "--model claude-env-model --effort high" "$(args plain)" "COGITOR_CLAUDE_MODEL is the fallback below the setting"
+cog close conf flagged plain > /dev/null
+ok "settings reach new workers"
+
 # worktree worker with a commit: worktree trashed at close, branch kept until merged
 echo "TASK: commit" | cog spawn beta --worktree --command "$T/agent" \
   --env "AGENT_WORK=echo hi > f.txt && git add f.txt && git commit -q -m beta" > /dev/null
@@ -244,14 +301,61 @@ sleep 1.5
 screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
 has "Needs you" "$screen" "board groups workers"
 has "no network" "$screen" "board shows the report summary"
+closed() { cog status --json | jq -r '[.[] | select(.status == "closed")] | length'; }
+before=$(closed)
 rex send-key -s "$REX_SESSION" -b "$board" g
 rex send-key -s "$REX_SESSION" -b "$board" x
 rex send-key -s "$REX_SESSION" -b "$board" y
 sleep 2
-closed=$(cog status --json | jq -r '[.[] | select(.status == "closed")] | length')
-[ "$closed" -ge 3 ] || fail "board closes the selected worker" "closed: $closed"
-rex send-key -s "$REX_SESSION" -b "$board" q
+[ "$(closed)" -gt "$before" ] || fail "board closes the selected worker" "closed: $(closed), before: $before"
 ok "board"
+
+# settings view: 4 opens it, keys change values at once, the CLI reads them back
+press() { rex send-key -s "$REX_SESSION" -b "$board" "$@"; sleep 0.3; }
+look() { rex capture -s "$REX_SESSION" -b "$board" --trim; }
+press 4
+screen=$(look)
+has "4 Settings" "$screen" "the header lists the settings tab"
+has "Worker effort" "$screen" "settings view lists the effort"
+has "Workers per tab" "$screen" "settings view lists the workers per tab"
+has "(default)" "$(printf '%s\n' "$screen" | grep 'Worker effort')" "settings view marks a default"
+press j j right
+[ "$(cog config worker.effort)" = xhigh ] || fail "right steps to the next choice" "$(cog config worker.effort)"
+has "worker.effort = xhigh" "$(look)" "the footer confirms the change"
+press left left
+[ "$(cog config worker.effort)" = medium ] || fail "left steps to the previous choice" "$(cog config worker.effort)"
+press enter
+[ "$(cog config worker.effort)" = high ] || fail "enter steps to the next choice" "$(cog config worker.effort)"
+press enter enter
+[ "$(cog config worker.effort)" = medium ] || fail "enter wraps around" "$(cog config worker.effort)"
+press k enter
+rex send -s "$REX_SESSION" -b "$board" claude-board-model
+press enter
+[ "$(cog config worker.model)" = claude-board-model ] || fail "the model field saves on enter" "$(cog config worker.model)"
+has "claude-board-model" "$(look | grep 'Worker model')" "the settings view shows the new model"
+press enter
+rex send -s "$REX_SESSION" -b "$board" x-ignored
+press esc
+[ "$(cog config worker.model)" = claude-board-model ] || fail "esc leaves the model alone"
+press enter
+for _ in $(seq 24); do rex send-key -s "$REX_SESSION" -b "$board" backspace; done
+press enter
+[ -z "$(cog config worker.model)" ] || fail "an empty model restores the default" "$(cog config worker.model)"
+press j j j enter
+[ "$(cog config open.target)" = ticket ] || fail "the open toggle moves to ticket"
+press enter
+[ "$(cog config open.target)" = pr ] || fail "the open toggle moves back to pr"
+cog config workers.per_tab 6 > /dev/null
+cog config worker.effort high > /dev/null
+sleep 0.5
+look > "$T/settings.txt"
+has "6" "$(grep 'Workers per tab' "$T/settings.txt")" "the settings view follows a change from the CLI"
+press tab
+has "Needs you" "$(look)" "tab goes from settings to workers"
+cog config --unset workers.per_tab > /dev/null
+cog config --unset worker.effort > /dev/null
+rex send-key -s "$REX_SESSION" -b "$board" q
+ok "settings view"
 
 # resolving a worker from another directory, and across projects
 out=$(cd "$T" && cog status --all)
@@ -392,9 +496,29 @@ has "#12 failing" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "board s
 rex send-key -s "$REX_SESSION" -b "$board" 2
 sleep 0.5
 has "#12 failing" "$(rex capture -s "$REX_SESSION" -b "$board" --trim | grep TK-1)" "board shows the PR on the issue row"
+ok "board shows the PR"
+
+# o opens the issue's pull request by default, the ticket when set so
+opened() { for _ in $(seq 20); do [ "$(tail -n 1 "$T/opened" 2>/dev/null)" = "$1" ] && return 0; sleep 0.2; done; fail "$2" "opened: $(tail -n 1 "$T/opened" 2>/dev/null)"; }
+has "› TK-1" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "the cursor starts on TK-1"
+rex send-key -s "$REX_SESSION" -b "$board" o
+opened https://github.com/example/e2e/pull/12 "o opens the pull request"
+sleep 0.3
+has "opened pull request #12" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "the footer says it opened the pull request"
+cog config open.target ticket > /dev/null
+sleep 0.5
+rex send-key -s "$REX_SESSION" -b "$board" o
+opened "file://$ISSUES#TK-1" "o opens the ticket when open.target is ticket"
+sleep 0.3
+has "opened ticket TK-1" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "the footer says it opened the ticket"
+cog config --unset open.target > /dev/null
+sleep 0.5
+rex send-key -s "$REX_SESSION" -b "$board" j
+rex send-key -s "$REX_SESSION" -b "$board" o
+opened "file://$ISSUES#TK-2" "o opens the ticket of an issue without a pull request"
 rex send-key -s "$REX_SESSION" -b "$board" q
 board=
-ok "board shows the PR"
+ok "open picks the pull request or the ticket"
 
 cog start TK-2 --command "$T/agent" > /dev/null
 rc cog wait --for 30s tk-2
@@ -421,6 +545,8 @@ has "1 ready · 0 need you · 1 in progress · 2 up next · 0 done" "$screen" "t
 has "$(date '+%a %-d %b %Y')" "$screen" "today header has the date"
 has "#12 passing" "$(printf '%s\n' "$screen" | grep TK-1)" "a passing open PR is ready to merge"
 has "Filed from the terminal" "$(printf '%s\n' "$screen" | grep TK-3)" "a todo ticket is up next"
+rex send-key -s "$REX_SESSION" -b "$board" o
+opened https://github.com/example/e2e/pull/12 "o in today opens the pull request"
 rex send-key -s "$REX_SESSION" -b "$board" q
 board=
 ok "today view"
