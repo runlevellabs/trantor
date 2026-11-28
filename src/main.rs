@@ -27,7 +27,7 @@ use store::{Scope, Store, Worker};
 
 #[derive(Parser)]
 #[command(
-    name = "cogitor",
+    name = "trantor",
     version,
     about = "A command center for coding agents in the terminal"
 )]
@@ -164,7 +164,7 @@ enum Cmd {
 enum SkillCmd {
     /// Print the skill
     Show,
-    /// Write DIR/cogitor/SKILL.md
+    /// Write DIR/trantor/SKILL.md
     Install {
         /// Skills directory [default: ~/.claude/skills]
         #[arg(long, value_name = "DIR")]
@@ -232,7 +232,7 @@ struct StartArgs {
     command: Option<String>,
     #[arg(long)]
     session: Option<String>,
-    /// Set a variable in the worker's environment (repeatable); wins over cogitor env
+    /// Set a variable in the worker's environment (repeatable); wins over trantor env
     #[arg(long, value_name = "KEY=VALUE")]
     env: Vec<String>,
     #[arg(long, value_name = "D", default_value = "4m")]
@@ -282,13 +282,13 @@ struct SpawnArgs {
     /// Working directory (default: the project root)
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
-    /// Give the worker its own git worktree on branch cogitor/ID
+    /// Give the worker its own git worktree on branch trantor/ID
     #[arg(long)]
     worktree: bool,
     /// Permission mode passed to the agent CLI
     #[arg(long, value_name = "MODE")]
     permission: Option<String>,
-    /// Set a variable in the worker's environment (repeatable); wins over cogitor env
+    /// Set a variable in the worker's environment (repeatable); wins over trantor env
     #[arg(long, value_name = "KEY=VALUE")]
     env: Vec<String>,
     /// Run this shell command as the worker instead of a known agent CLI
@@ -324,7 +324,7 @@ impl Ctx {
         }
         let mut found = self.store.workers_named(name)?;
         match found.len() {
-            0 => bail!("no such worker: {name} (see: cogitor status --all)"),
+            0 => bail!("no such worker: {name} (see: trantor status --all)"),
             1 => Ok(found.remove(0)),
             _ => bail!(
                 "worker {name} exists in several projects ({}); pass --project DIR",
@@ -348,6 +348,11 @@ fn run() -> Result<u8> {
             return Ok(if e.use_stderr() { 64 } else { 0 });
         }
     };
+    // Old state can move only into an empty state directory, so this runs
+    // before anything, the daemon included, creates files there.
+    if !matches!(cli.cmd, Cmd::Skill { .. } | Cmd::Hook) {
+        store::carry_over()?;
+    }
     match &cli.cmd {
         Cmd::Daemon { cmd } => {
             match cmd {
@@ -359,7 +364,7 @@ fn run() -> Result<u8> {
         }
         // A broken hook must never stop the agent that called it.
         Cmd::Hook => {
-            let _ = hook::run();
+            let _ = store::carry_over().and_then(|()| hook::run());
             return Ok(0);
         }
         Cmd::Skill { cmd } => {
@@ -475,18 +480,28 @@ fn run() -> Result<u8> {
                 site,
                 account,
                 keychain,
-            } => task::add(
-                store,
-                tracker::Account {
-                    secret: keychain.unwrap_or_else(|| format!("cogitor-{kind}")),
-                    site: match kind.as_str() {
-                        "file" => std::path::absolute(&site)?.display().to_string(),
-                        _ => site.trim_end_matches('/').to_string(),
+            } => {
+                let site = match kind.as_str() {
+                    "file" => std::path::absolute(&site)?.display().to_string(),
+                    _ => site.trim_end_matches('/').to_string(),
+                };
+                let stored = store
+                    .trackers()?
+                    .into_iter()
+                    .find(|t| t.account.kind == kind && t.account.site == site)
+                    .map(|t| t.account.secret);
+                task::add(
+                    store,
+                    tracker::Account {
+                        secret: keychain
+                            .or(stored)
+                            .unwrap_or_else(|| format!("trantor-{kind}")),
+                        site,
+                        kind,
+                        account,
                     },
-                    kind,
-                    account,
-                },
-            )?,
+                )?
+            }
             TrackerCmd::Ls => task::list(store)?,
         },
         Cmd::Link { key, jql, tracker } => {
@@ -567,7 +582,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("cogitor: {e:#}");
+            eprintln!("trantor: {e:#}");
             ExitCode::from(1)
         }
     }

@@ -1,11 +1,12 @@
 use std::collections::hash_map::DefaultHasher;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use serde::Serialize;
 
@@ -121,21 +122,80 @@ const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provide
     w.pr_number, w.pr_url, w.pr_state, w.pr_draft, w.pr_head, w.pr_checks, w.pr_told";
 
 pub fn home() -> PathBuf {
-    if let Some(dir) = env::var_os("COGITOR_HOME") {
+    if let Some(dir) = env::var_os("TRANTOR_HOME") {
         return dir.into();
     }
     // A debug build is a build under development, often by a worker that
-    // cogitor itself started. It must never open, migrate or close the live
+    // trantor itself started. It must never open, migrate or close the live
     // state, so it gets a throwaway directory of its own per checkout.
     if cfg!(debug_assertions) {
         let mut hasher = DefaultHasher::new();
         env::current_exe().unwrap_or_default().hash(&mut hasher);
-        return env::temp_dir().join(format!("cogitor-dev-{:08x}", hasher.finish() as u32));
+        return env::temp_dir().join(format!("trantor-dev-{:08x}", hasher.finish() as u32));
     }
-    if let Some(dir) = env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join("cogitor");
+    default_home("trantor")
+}
+
+fn default_home(name: &str) -> PathBuf {
+    match env::var_os("XDG_STATE_HOME") {
+        Some(dir) => PathBuf::from(dir).join(name),
+        None => PathBuf::from(env::var_os("HOME").unwrap_or_default())
+            .join(".local/state")
+            .join(name),
     }
-    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/state/cogitor")
+}
+
+// Before trantor this tool was cogitor; its state moves here once.
+pub fn carry_over() -> Result<()> {
+    let to = home();
+    let (from, asked) = match env::var_os("TRANTOR_MIGRATE_FROM") {
+        Some(dir) => (PathBuf::from(dir), true),
+        None if to == default_home("trantor") => (default_home("cogitor"), false),
+        None => return Ok(()),
+    };
+    if !from.is_dir() {
+        return Ok(());
+    }
+    if fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
+        if asked {
+            bail!(
+                "{} already holds state; nothing moved from {}",
+                to.display(),
+                from.display()
+            );
+        }
+        return Ok(());
+    }
+    // Held until the move is done, so no daemon can start in the old directory meanwhile.
+    let lock = match File::open(from.join("daemon.lock")) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("could not open the old daemon lock"),
+    };
+    if lock.as_ref().is_some_and(|l| l.try_lock().is_err()) {
+        bail!(
+            "a daemon still runs from {}; run `cogitor daemon stop` first, then try again",
+            from.display()
+        );
+    }
+    // In WAL mode the newest commits may sit in the -wal file, so it moves with
+    // the database. The database moves last: once it has its new name, this step is done.
+    if !from.join("trantor.db").exists() {
+        for suffix in ["-wal", "-shm", ""] {
+            let old = from.join(format!("cogitor.db{suffix}"));
+            if old.exists() {
+                fs::rename(&old, from.join(format!("trantor.db{suffix}")))
+                    .with_context(|| format!("could not rename {}", old.display()))?;
+            }
+        }
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&from, &to)
+        .with_context(|| format!("could not move {} to {}", from.display(), to.display()))?;
+    eprintln!("trantor: moved the state in {} to {}", from.display(), to.display());
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -282,7 +342,7 @@ impl Store {
     pub fn open() -> Result<Store> {
         let dir = home();
         fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-        let conn = Connection::open(dir.join("cogitor.db"))?;
+        let conn = Connection::open(dir.join("trantor.db"))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
@@ -340,6 +400,16 @@ impl Store {
         self.conn.execute(
             "UPDATE projects SET session = ?1 WHERE id = ?2",
             params![session, id],
+        )?;
+        Ok(())
+    }
+
+    // Archived rows too; updated_at stays, since the board shows it as time in state.
+    pub fn move_cwd(&self, project_id: i64, from: &str, to: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET cwd = ?3 || substr(cwd, length(?2) + 1) WHERE project_id = ?1 \
+             AND (cwd = ?2 OR substr(cwd, 1, length(?2) + 1) = ?2 || '/')",
+            params![project_id, from, to],
         )?;
         Ok(())
     }

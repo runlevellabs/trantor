@@ -1,5 +1,5 @@
 [package]
-name = "cogitor"
+name = "trantor"
 version = "0.1.0"
 edition = "2024"
 description = "A command center for coding agents in the terminal"
