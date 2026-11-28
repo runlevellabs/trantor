@@ -1,4 +1,5 @@
 use std::env;
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,6 +89,49 @@ pub fn run(cmd: &mut Command) -> Result<String> {
         bail!("{program}: {}", err.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn read_secret(prompt: &str) -> Result<String> {
+    let mut stdin = io::stdin();
+    let mut bytes = Vec::new();
+    if !stdin.is_terminal() {
+        stdin.read_to_end(&mut bytes)?;
+    } else {
+        eprint!("{prompt}");
+        let mut saved = unsafe { std::mem::zeroed::<libc::termios>() };
+        if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+            bail!("could not read the terminal settings");
+        }
+        let mut quiet = saved;
+        quiet.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        quiet.c_cc[libc::VMIN] = 1;
+        quiet.c_cc[libc::VTIME] = 0;
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+        let mut byte = [0u8];
+        let read = loop {
+            match stdin.read(&mut byte) {
+                Ok(0) => break Ok(()),
+                Ok(_) => match byte[0] {
+                    b'\n' | b'\r' => break Ok(()),
+                    3 | 4 => break Err(anyhow!("cancelled")),
+                    8 | 127 => {
+                        bytes.pop();
+                    }
+                    b => bytes.push(b),
+                },
+                Err(e) => break Err(e.into()),
+            }
+        };
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
+        eprintln!();
+        read?;
+    }
+    let token = String::from_utf8(bytes).context("the token is not UTF-8")?;
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("no token given");
+    }
+    Ok(token.to_string())
 }
 
 pub fn table(rows: &[Vec<String>]) {

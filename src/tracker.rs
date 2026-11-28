@@ -1,5 +1,7 @@
 use std::env;
-use std::process::Command;
+use std::fmt;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -46,14 +48,62 @@ pub trait Tracker {
     fn advance(&self, key: &str, to: Stage) -> Result<Option<String>>;
 }
 
+#[derive(Debug)]
+pub struct Rejected(String);
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 pub fn open(a: &Account) -> Result<Box<dyn Tracker>> {
+    connect(a, secret(&a.secret, &a.account)?)
+}
+
+pub fn connect(a: &Account, token: String) -> Result<Box<dyn Tracker>> {
     match a.kind.as_str() {
-        "jira" => Ok(Box::new(Jira::new(a)?)),
+        "jira" => Ok(Box::new(Jira::new(a, token))),
         other => bail!("unknown tracker kind: {other}"),
     }
 }
 
-fn secret(service: &str, account: &str) -> Result<String> {
+pub fn store_secret(service: &str, account: &str, token: &str) -> Result<()> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let (mut cmd, input) = if which("security").is_some() {
+        let hex: String = token.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut c = Command::new("security");
+        c.arg("-i");
+        let line = format!(
+            "add-generic-password -U -s {} -a {} -X {hex}\n",
+            quote(service),
+            quote(account)
+        );
+        (c, line)
+    } else if which("secret-tool").is_some() {
+        let mut c = Command::new("secret-tool");
+        c.args(["store", "--label", service, "service", service, "account", account]);
+        (c, token.to_string())
+    } else {
+        bail!("no keychain found to store the token in");
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not start the keychain tool")?;
+    let written = child.stdin.take().map(|mut s| s.write_all(input.as_bytes()));
+    let status = child.wait()?;
+    if !status.success() || !matches!(written, Some(Ok(()))) {
+        bail!("could not store the token in keychain service {service}");
+    }
+    Ok(())
+}
+
+pub fn secret(service: &str, account: &str) -> Result<String> {
     if let Ok(token) = env::var("COGITOR_TRACKER_TOKEN") {
         return Ok(token);
     }
@@ -97,9 +147,8 @@ struct Jira {
 }
 
 impl Jira {
-    fn new(a: &Account) -> Result<Jira> {
-        let token = secret(&a.secret, &a.account)?;
-        Ok(Jira {
+    fn new(a: &Account, token: String) -> Jira {
+        Jira {
             site: a.site.trim_end_matches('/').to_string(),
             auth: format!("Basic {}", base64(format!("{}:{token}", a.account).as_bytes())),
             agent: ureq::Agent::config_builder()
@@ -107,7 +156,7 @@ impl Jira {
                 .http_status_as_error(false)
                 .build()
                 .into(),
-        })
+        }
     }
 
     fn call(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value> {
@@ -141,7 +190,11 @@ impl Jira {
                 _ => "",
             };
             let detail: String = text.chars().take(200).collect();
-            bail!("Jira answered {status} to {method} {path}{hint} {detail}");
+            let message = format!("Jira answered {status} to {method} {path}{hint} {detail}");
+            if status == 401 {
+                return Err(Rejected(message).into());
+            }
+            bail!(message);
         }
         Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }

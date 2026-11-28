@@ -5,14 +5,33 @@ use anyhow::{Context, Result, bail};
 use crate::git::git;
 use crate::project::Project;
 use crate::store::{IssueRow, Link, Store, Worker};
-use crate::tracker::{self, Account, Detail, Stage};
-use crate::util::table;
+use crate::tracker::{self, Account, Detail, Rejected, Stage};
+use crate::util::{read_secret, table};
 use crate::worker::{self, SpawnOpts};
 
 pub const DEFAULT_FILTER: &str = "assignee in (currentUser(), EMPTY)";
 
 pub fn add(store: &Store, account: Account) -> Result<()> {
-    let name = tracker::open(&account)?.whoami()?;
+    let stored = match tracker::secret(&account.secret, &account.account) {
+        Ok(token) => match tracker::connect(&account, token)?.whoami() {
+            Err(e) if e.is::<Rejected>() => {
+                eprintln!("Jira rejected the token in keychain service {}; give a new one", account.secret);
+                None
+            }
+            name => Some(name?),
+        },
+        Err(_) => None,
+    };
+    let name = match stored {
+        Some(name) => name,
+        None => {
+            let token = read_secret(&format!("API token for {} at {}: ", account.account, account.site))?;
+            let name = tracker::connect(&account, token.clone())?.whoami()?;
+            tracker::store_secret(&account.secret, &account.account, &token)?;
+            println!("stored the token in keychain service {}", account.secret);
+            name
+        }
+    };
     let id = store.tracker_upsert(&account)?;
     println!("tracker {id}: {} {} as {name}", account.kind, account.site);
     println!("next: cogitor link KEY, from the repository that project's tickets belong to");

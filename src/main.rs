@@ -137,9 +137,9 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TrackerCmd {
-    /// Add or update a tracker; the token is read from the keychain
+    /// Add or update a tracker; asks for the token (or reads a piped one) if the keychain has none that works
     Add {
-        /// jira
+        #[arg(value_parser = ["jira"])]
         kind: String,
         #[arg(long, value_name = "URL")]
         site: String,
