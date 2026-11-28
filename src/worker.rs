@@ -128,6 +128,57 @@ pub struct SpawnOpts {
     pub quiet: i64,
 }
 
+pub fn parse_env(pair: &str) -> Result<(String, String)> {
+    let (key, value) = pair
+        .split_once('=')
+        .filter(|(k, _)| valid_env_key(k))
+        .with_context(|| format!("--env needs KEY=VALUE, got: {pair}"))?;
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn valid_env_key(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub fn env_list(store: &Store, project: &Project) -> Result<()> {
+    let vars = store.env_defaults(project.id)?;
+    if vars.is_empty() {
+        println!("no environment defaults; set one with: cogitor env set KEY=VALUE");
+    }
+    for (k, v) in vars {
+        println!("{k}={v}");
+    }
+    Ok(())
+}
+
+pub fn env_set(store: &Store, project: &Project, pairs: &[String]) -> Result<()> {
+    let vars = pairs
+        .iter()
+        .map(|p| parse_env(p))
+        .collect::<Result<Vec<_>>>()?;
+    for (k, v) in &vars {
+        store.env_set(project.id, k, v)?;
+        println!("{k}={v}");
+    }
+    Ok(())
+}
+
+pub fn env_unset(store: &Store, project: &Project, keys: &[String]) -> Result<()> {
+    for k in keys {
+        if !valid_env_key(k) {
+            bail!("not a variable name: {k}");
+        }
+        if store.env_unset(project.id, k)? {
+            println!("unset {k}");
+        } else {
+            println!("{k} was not set");
+        }
+    }
+    Ok(())
+}
+
 fn read_spec(file: Option<&Path>) -> Result<String> {
     let text = match file {
         Some(path) => fs::read_to_string(path)
@@ -162,18 +213,16 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
     if !valid_id(id) {
         bail!("worker ID must be lowercase letters, digits and hyphens, at most 40 characters");
     }
-    let mut user_env = Vec::new();
+    let mut merged: BTreeMap<String, String> = store.env_defaults(project.id)?.into_iter().collect();
     for pair in &o.env {
-        let (key, value) = pair
-            .split_once('=')
-            .filter(|(k, _)| {
-                !k.is_empty()
-                    && !k.starts_with(|c: char| c.is_ascii_digit())
-                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-            .with_context(|| format!("--env needs KEY=VALUE, got: {pair}"))?;
-        user_env.push((key.to_string(), value.to_string()));
+        let (key, value) = parse_env(pair)?;
+        merged.insert(key, value);
     }
+    let root = project.root.to_string_lossy();
+    let user_env: Vec<(String, String)> = merged
+        .into_iter()
+        .map(|(k, v)| (k, v.replace("<root>", &root)))
+        .collect();
     let (backend_name, session) = match o.session {
         Some(session) => ("rex", session),
         None => mux::current()?,
@@ -267,6 +316,7 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
     })?;
 
     let env_json = serde_json::to_string(&user_env.iter().cloned().collect::<BTreeMap<_, _>>())?;
+    let env_line: Vec<String> = user_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let row = store.insert_worker(&NewWorker {
         project_id: project.id,
         name: id,
@@ -290,8 +340,8 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
     );
     println!("  pane:   {}", pane.pane);
     println!("  cwd:    {}", cwd.display());
-    if !o.env.is_empty() {
-        println!("  env:    {}", o.env.join(" "));
+    if !env_line.is_empty() {
+        println!("  env:    {}", env_line.join(" "));
     }
     println!("  spec:   {}", spec.display());
     println!("  report: {}", report.display());

@@ -13,6 +13,7 @@ export COGITOR_HOME="$T/home"
 export TRASH_DIR="$T/trash"
 export COGITOR_TRASH="$T/to-trash"
 export XDG_CONFIG_HOME="$T/config"
+export COGITOR_TRACK_SECS=1
 mkdir -p "$TRASH_DIR"
 cat > "$COGITOR_TRASH" <<'EOF'
 #!/bin/sh
@@ -25,6 +26,7 @@ cat > "$T/agent" <<'EOF'
 #!/bin/sh
 [ -n "${AGENT_WORK:-}" ] && sh -c "$AGENT_WORK"
 printf 'STATUS: %s\nSUMMARY: first turn\n' "${AGENT_STATUS:-DONE}" > "$COGITOR_REPORT"
+[ -n "${SHARED_DIR:-}" ] && printf 'SHARED_DIR: %s\n' "$SHARED_DIR" >> "$COGITOR_REPORT"
 while read -r line; do
   printf 'STATUS: DONE\nSUMMARY: told: %s\n' "$line" > "$COGITOR_REPORT"
 done
@@ -96,6 +98,22 @@ echo "TASK: ask" | cog spawn asker --command "$T/agent" --env AGENT_STATUS=QUEST
 rc cog wait --for 30s
 has "asker QUESTION" "$out" "QUESTION status passes through"
 ok "question"
+
+# project environment defaults; a flag wins over a default
+has "no environment defaults" "$(cog env)" "env starts empty"
+cog env set 'SHARED_DIR=<root>/target' AGENT_STATUS=BLOCKED > /dev/null
+has "SHARED_DIR=<root>/target" "$(cog env)" "env lists a default"
+echo "TASK: env" | cog spawn envy --command "$T/agent" --env AGENT_STATUS=DONE > /dev/null
+rc cog wait --for 30s envy
+has "envy DONE" "$out" "a flag wins over a default"
+has "SHARED_DIR: $REPO/target" "$(cat .cogitor/workers/envy/report.md)" "worker gets the default with <root> filled in"
+cog env unset SHARED_DIR AGENT_STATUS > /dev/null
+has "no environment defaults" "$(cog env)" "env unset removes defaults"
+rc cog env set 1BAD=x
+[ "$code" = 1 ] || fail "env set refuses a bad name" "$out"
+cog start --help | grep -q -- '--env' || fail "start takes --env"
+cog close envy > /dev/null
+ok "env"
 
 # worktree worker with a commit: worktree trashed at close, branch kept until merged
 echo "TASK: commit" | cog spawn beta --worktree --command "$T/agent" \
@@ -198,11 +216,64 @@ ok "cross-project lookup"
 
 # close everything; no tab may outlive its worker
 cog close alpha asker delta echo1 hooked > /dev/null
-left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|beta|gamma|delta|echo1|hooked)$' || true)
+left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|envy|beta|gamma|delta|echo1|hooked)$' || true)
 [ "$left" = 0 ] || fail "tabs left open: $left"
 rc cog spawn alpha --command "$T/agent" --spec /dev/null
 [ "$code" = 1 ] || fail "spawn refuses an existing ID"
 ok "close"
+
+# tickets from a file tracker: link, list, start, focus, close-out on Done
+ISSUES="$T/issues.json"
+cat > "$ISSUES" <<'EOF'
+[
+  {"key": "TK-1", "title": "First ticket", "status": "To Do", "category": "todo", "kind": "Task", "description": "Do the first thing."},
+  {"key": "TK-2", "title": "Second ticket", "status": "To Do", "category": "todo", "kind": "Bug", "description": ""},
+  {"key": "OT-1", "title": "Other project", "status": "To Do", "category": "todo", "kind": "Task", "description": ""}
+]
+EOF
+has "as test" "$(cog tracker add file --site "$ISSUES" --account test)" "file tracker added"
+out=$(cog link TK)
+has "2 issue(s) cached" "$out" "link caches the project's issues only"
+out=$(cog issues)
+has "TK-1" "$out" "issues lists the ticket"
+has "First ticket" "$out" "issues shows the title"
+ok "link and issues"
+
+wstatus() { cog status --json | jq -r --arg n "$1" '.[] | select(.name == $n) | .status'; }
+fstatus() { jq -r --arg k "$1" '.[] | select(.key == $k) | .status' "$ISSUES"; }
+out=$(cog start TK-1 --command "$T/agent")
+has "TK-1 moved to In Progress" "$out" "start advances the ticket"
+[ "$(fstatus TK-1)" = "In Progress" ] || fail "advance rewrites the file"
+has "In Progress" "$(cog issues | grep TK-1)" "issues shows the new status"
+has "Do the first thing." "$(cat .cogitor/workers/tk-1/spec.md)" "spec carries the description"
+[ "$(git -C .cogitor/worktrees/tk-1 branch --show-current)" = cogitor/TK-1 ] || fail "ticket worker on its branch"
+rc cog wait --for 30s tk-1
+has "tk-1 DONE" "$out" "ticket worker reports"
+ok "start"
+
+out=$(cog start TK-1 --command "$T/agent")
+has "already has a worker" "$out" "second start focuses the worker"
+[ "$(cog status --json | jq '[.[] | select(.name == "tk-1")] | length')" = 1 ] || fail "second start spawns nothing"
+ok "start again focuses"
+
+cog start TK-2 --command "$T/agent" > /dev/null
+rc cog wait --for 30s tk-2
+echo wip > .cogitor/worktrees/tk-2/wip.txt
+jq '(.[] | select(.key == "TK-1" or .key == "TK-2")) |= (.status = "Done" | .category = "done")' \
+  "$ISSUES" > "$T/issues.next"
+mv "$T/issues.next" "$ISSUES"
+for _ in $(seq 40); do
+  [ "$(wstatus tk-1)" = closed ] && break
+  sleep 0.5
+done
+[ "$(wstatus tk-1)" = closed ] || fail "a done ticket closes its worker"
+[ ! -e .cogitor/worktrees/tk-1 ] || fail "a done ticket's worktree goes"
+[ "$(wstatus tk-2)" != closed ] || fail "a worker with uncommitted work stays"
+[ -f .cogitor/worktrees/tk-2/wip.txt ] || fail "uncommitted work still on disk"
+note=$(cog status --json | jq -r '.[] | select(.name == "tk-2") | .note')
+has "uncommitted work is here" "$note" "the kept worker says why"
+cog close tk-2 > /dev/null
+ok "close-out on Done"
 
 echo
 echo "e2e passed: $pass checks"

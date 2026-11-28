@@ -12,30 +12,32 @@ use crate::worker::{self, SpawnOpts};
 pub const DEFAULT_FILTER: &str = "assignee in (currentUser(), EMPTY)";
 
 pub fn add(store: &Store, account: Account) -> Result<()> {
-    let stored = match tracker::secret(&account.secret, &account.account) {
-        Ok(token) => match tracker::connect(&account, token)?.whoami() {
-            Err(e) if e.is::<Rejected>() => {
-                eprintln!("Jira rejected the token in keychain service {}; give a new one", account.secret);
-                None
-            }
-            name => Some(name?),
-        },
-        Err(_) => None,
-    };
-    let name = match stored {
-        Some(name) => name,
-        None => {
-            let token = read_secret(&format!("API token for {} at {}: ", account.account, account.site))?;
-            let name = tracker::connect(&account, token.clone())?.whoami()?;
-            tracker::store_secret(&account.secret, &account.account, &token)?;
-            println!("stored the token in keychain service {}", account.secret);
-            name
-        }
+    let name = if tracker::needs_token(&account.kind) {
+        login(&account)?
+    } else {
+        tracker::open(&account)?.whoami()?
     };
     let id = store.tracker_upsert(&account)?;
     println!("tracker {id}: {} {} as {name}", account.kind, account.site);
     println!("next: cogitor link KEY, from the repository that project's tickets belong to");
     Ok(())
+}
+
+fn login(account: &Account) -> Result<String> {
+    if let Ok(token) = tracker::secret(&account.secret, &account.account) {
+        match tracker::connect(account, token)?.whoami() {
+            Err(e) if e.is::<Rejected>() => eprintln!(
+                "the {} tracker rejected the token in keychain service {}; give a new one",
+                account.kind, account.secret
+            ),
+            name => return name,
+        }
+    }
+    let token = read_secret(&format!("API token for {} at {}: ", account.account, account.site))?;
+    let name = tracker::connect(account, token.clone())?.whoami()?;
+    tracker::store_secret(&account.secret, &account.account, &token)?;
+    println!("stored the token in keychain service {}", account.secret);
+    Ok(name)
 }
 
 pub fn list(store: &Store) -> Result<()> {
@@ -198,6 +200,7 @@ pub struct StartOpts {
     pub permission: Option<String>,
     pub command: Option<String>,
     pub session: Option<String>,
+    pub env: Vec<String>,
     pub quiet: i64,
     pub keep_status: bool,
 }
@@ -251,7 +254,7 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
             worktree: true,
             branch: Some(branch),
             task: Some((link.tracker_id, key.clone())),
-            env: Vec::new(),
+            env: o.env,
             session: o.session,
             quiet: o.quiet,
         },

@@ -121,6 +121,11 @@ enum Cmd {
     },
     /// Start a worker on a ticket: worktree, branch, In Progress, spec from the ticket
     Start(StartArgs),
+    /// List the variables every worker in this project gets; <root> is the project root
+    Env {
+        #[command(subcommand)]
+        cmd: Option<EnvCmd>,
+    },
     /// Show every worker in every project, live
     Board,
     /// Open the board beside this pane
@@ -137,10 +142,12 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TrackerCmd {
-    /// Add or update a tracker; asks for the token (or reads a piped one) if the keychain has none that works
+    /// Add or update a tracker; for jira, asks for the token (or reads a piped one) if the keychain has none that works
     Add {
-        #[arg(value_parser = ["jira"])]
+        /// jira, or file for a JSON list of issues on disk
+        #[arg(value_parser = ["jira", "file"])]
         kind: String,
+        /// The Jira site URL, or the path of the issues file
         #[arg(long, value_name = "URL")]
         site: String,
         /// The login the token belongs to
@@ -169,11 +176,28 @@ struct StartArgs {
     command: Option<String>,
     #[arg(long)]
     session: Option<String>,
+    /// Set a variable in the worker's environment (repeatable); wins over cogitor env
+    #[arg(long, value_name = "KEY=VALUE")]
+    env: Vec<String>,
     #[arg(long, value_name = "D", default_value = "4m")]
     quiet: String,
     /// Leave the ticket's status alone
     #[arg(long)]
     keep_status: bool,
+}
+
+#[derive(Subcommand)]
+enum EnvCmd {
+    /// Give every new worker in this project these variables
+    Set {
+        #[arg(required = true, value_name = "KEY=VALUE")]
+        pairs: Vec<String>,
+    },
+    /// Stop giving new workers these variables
+    Unset {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -207,7 +231,7 @@ struct SpawnArgs {
     /// Permission mode passed to the agent CLI
     #[arg(long, value_name = "MODE")]
     permission: Option<String>,
-    /// Set a variable in the worker's environment (repeatable)
+    /// Set a variable in the worker's environment (repeatable); wins over cogitor env
     #[arg(long, value_name = "KEY=VALUE")]
     env: Vec<String>,
     /// Run this shell command as the worker instead of a known agent CLI
@@ -394,7 +418,10 @@ fn run() -> Result<u8> {
                 store,
                 tracker::Account {
                     secret: keychain.unwrap_or_else(|| format!("cogitor-{kind}")),
-                    site: site.trim_end_matches('/').to_string(),
+                    site: match kind.as_str() {
+                        "file" => std::path::absolute(&site)?.display().to_string(),
+                        _ => site.trim_end_matches('/').to_string(),
+                    },
                     kind,
                     account,
                 },
@@ -420,9 +447,18 @@ fn run() -> Result<u8> {
                 permission: a.permission,
                 command: a.command,
                 session: a.session,
+                env: a.env,
                 keep_status: a.keep_status,
             },
         )?,
+        Cmd::Env { cmd } => {
+            let project = ctx.project()?;
+            match cmd {
+                None => worker::env_list(store, &project)?,
+                Some(EnvCmd::Set { pairs }) => worker::env_set(store, &project, &pairs)?,
+                Some(EnvCmd::Unset { keys }) => worker::env_unset(store, &project, &keys)?,
+            }
+        }
         Cmd::Board => board::run()?,
         Cmd::Up => worker::up()?,
         Cmd::Daemon { .. } | Cmd::Hook => unreachable!(),

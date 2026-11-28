@@ -81,6 +81,14 @@ screen stops changing.
 On the board: `j`/`k` move, Enter jumps to the worker's tab, `t` sends a
 follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 
+### Orchestrator
+
+`skills/cogitor/SKILL.md` is an agent skill that turns a Claude Code session
+into the command center: it starts workers, waits on them in the background,
+reviews their diffs, sends fix rounds and lands accepted work, and tells you
+what happened as it goes. Copy or link the `skills/cogitor` directory into
+your agent's skills directory to install it.
+
 ### Tickets
 
 Store the tracker's API token in the keychain, then connect it and map a
@@ -117,6 +125,16 @@ shorter than an Atlassian token; pass the token as shown instead.
 
 Extra rules for every worker go in `~/.config/cogitor/protocol.md`; cogitor
 appends them to each spec.
+
+Variables every worker in a project should get go in the project's defaults.
+`<root>` in a value becomes the project root, so worktrees can share one build
+directory. `--env KEY=VALUE` on `spawn` or `start` wins over a default.
+
+```sh
+cogitor env set 'CARGO_TARGET_DIR=<root>/target'
+cogitor env                     # list the defaults
+cogitor env unset CARGO_TARGET_DIR
+```
 
 ## Develop
 

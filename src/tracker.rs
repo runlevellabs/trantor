@@ -1,5 +1,6 @@
 use std::env;
 use std::fmt;
+use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -59,8 +60,18 @@ impl fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+pub fn needs_token(kind: &str) -> bool {
+    kind != "file"
+}
+
 pub fn open(a: &Account) -> Result<Box<dyn Tracker>> {
-    connect(a, secret(&a.secret, &a.account)?)
+    match a.kind.as_str() {
+        "file" => Ok(Box::new(IssueFile {
+            path: a.site.clone(),
+            account: a.account.clone(),
+        })),
+        _ => connect(a, secret(&a.secret, &a.account)?),
+    }
 }
 
 pub fn connect(a: &Account, token: String) -> Result<Box<dyn Tracker>> {
@@ -289,5 +300,79 @@ impl Tracker for Jira {
         };
         self.call("POST", &path, &[], Some(json!({ "transition": { "id": step["id"] } })))?;
         Ok(Some(step["to"]["name"].as_str().unwrap_or_default().to_string()))
+    }
+}
+
+struct IssueFile {
+    path: String,
+    account: String,
+}
+
+impl IssueFile {
+    fn load(&self) -> Result<Vec<Value>> {
+        let text = fs::read_to_string(&self.path)
+            .with_context(|| format!("could not read {}", self.path))?;
+        serde_json::from_str(&text).with_context(|| format!("{} is not a JSON list", self.path))
+    }
+
+    fn issue(&self, v: &Value) -> Issue {
+        let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        let key = text("key");
+        Issue {
+            project_key: key.split('-').next().unwrap_or_default().to_string(),
+            title: text("title"),
+            status: text("status"),
+            category: text("category"),
+            kind: text("kind"),
+            assignee: text("assignee"),
+            priority: text("priority"),
+            url: format!("file://{}#{key}", self.path),
+            key,
+        }
+    }
+
+    fn find<'a>(issues: &'a mut [Value], key: &str) -> Result<&'a mut Value> {
+        issues
+            .iter_mut()
+            .find(|v| v["key"] == key)
+            .with_context(|| format!("no issue {key}"))
+    }
+}
+
+impl Tracker for IssueFile {
+    fn whoami(&self) -> Result<String> {
+        self.load()?;
+        Ok(self.account.clone())
+    }
+
+    fn search(&self, project_key: &str, _filter: &str) -> Result<Vec<Issue>> {
+        Ok(self
+            .load()?
+            .iter()
+            .map(|v| self.issue(v))
+            .filter(|i| i.project_key == project_key)
+            .collect())
+    }
+
+    fn get(&self, key: &str) -> Result<Detail> {
+        let mut issues = self.load()?;
+        let v = IssueFile::find(&mut issues, key)?;
+        Ok(Detail {
+            issue: self.issue(v),
+            description: v["description"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+
+    fn advance(&self, key: &str, to: Stage) -> Result<Option<String>> {
+        let mut issues = self.load()?;
+        let v = IssueFile::find(&mut issues, key)?;
+        let (status, category) = match to {
+            Stage::Doing => ("In Progress", "doing"),
+        };
+        v["status"] = status.into();
+        v["category"] = category.into();
+        fs::write(&self.path, serde_json::to_string_pretty(&issues)? + "\n")
+            .with_context(|| format!("could not write {}", self.path))?;
+        Ok(Some(status.to_string()))
     }
 }
