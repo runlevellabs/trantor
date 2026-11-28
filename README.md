@@ -8,7 +8,7 @@ talk to one orchestrator agent. It starts a worker per ticket, each in its own
 tab and worktree, tells you when one finishes or needs you, and closes the tab
 and the worktree when the work has merged.
 
-Status: early. The worker lifecycle works on Rex. The board and the tracker
+Status: early. The worker lifecycle and the board work on Rex. The tracker
 integrations are next; see `TASKS.md`.
 
 ## How it fits together
@@ -19,7 +19,8 @@ One binary, three faces over one state store:
   events.
 - **CLI.** What the orchestrator agent calls: `spawn`, `wait`, `tell`, `peek`,
   `status`, `close`, `clean`.
-- **Board.** A terminal UI over the same state (planned).
+- **Board.** A terminal UI over the same state: every worker in every project,
+  grouped by what needs you, with a live view of the selected worker.
 
 | Term | Meaning |
 |---|---|
@@ -52,6 +53,7 @@ your own command.
 Run these from a project directory, inside a Rex pane.
 
 ```sh
+cogitor up                                # open the board beside this pane
 cogitor init                              # open the project's state
 cogitor spawn api-fix --spec spec.md      # start a worker in a new tab
 cogitor spawn ui --worktree < spec.md     # isolated worktree on branch cogitor/ui
@@ -68,8 +70,16 @@ A worker ends each turn by writing a report whose first line is
 
 ```text
 api-fix DONE /path/to/project/.cogitor/workers/api-fix/report.md
-ui QUIET screen unchanged for 4m and no report; run: cogitor peek ui
+ui WAITING Claude needs your permission to use Bash; run: cogitor peek ui
+docs QUIET screen unchanged for 4m and no report; run: cogitor peek docs
 ```
+
+Claude workers report their state through hooks, so `WAITING`, `IDLE` and the
+report arrive at once. Other agents fall back to `QUIET`, which fires when the
+screen stops changing.
+
+On the board: `j`/`k` move, Enter jumps to the worker's tab, `t` sends a
+follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 
 ### Environment
 

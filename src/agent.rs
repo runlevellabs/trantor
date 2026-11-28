@@ -18,6 +18,7 @@ pub struct Request<'a> {
     pub cwd: &'a Path,
     pub worker_dir: &'a Path,
     pub worktree: bool,
+    pub hooks: &'a Path,
 }
 
 pub struct Launch {
@@ -69,6 +70,7 @@ pub fn launch(r: &Request) -> Result<Launch> {
             let permission = permission(r, "COGITOR_CLAUDE_PERMISSION", "auto");
             push(&["claude", "--model", m, "--effort", e]);
             push(&["--permission-mode", &permission, "-n", r.name]);
+            push(&["--settings", &r.hooks.to_string_lossy()]);
             if r.worktree {
                 push(&["--add-dir", &worker_dir]);
             }

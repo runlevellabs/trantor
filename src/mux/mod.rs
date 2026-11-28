@@ -35,6 +35,8 @@ pub struct Spawn<'a> {
     pub cwd: &'a Path,
     pub argv: &'a [String],
     pub env: &'a [(String, String)],
+    pub beside: Option<&'a str>,
+    pub keep_open: bool,
 }
 
 pub trait Backend {
@@ -52,6 +54,13 @@ pub fn get(name: &str) -> Result<Box<dyn Backend>> {
     match name {
         "rex" => Ok(Box::new(rex::Rex)),
         other => bail!("unknown terminal backend: {other}"),
+    }
+}
+
+pub fn current_pane() -> Result<String> {
+    match env::var("REX_BLOCK") {
+        Ok(pane) if !pane.is_empty() => Ok(pane),
+        _ => bail!("cannot tell which pane this is: run cogitor inside a Rex pane"),
     }
 }
 

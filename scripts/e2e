@@ -49,6 +49,7 @@ finish() {
   for id in $(cog status --all --json 2>/dev/null | jq -r '.[] | select(.status != "closed") | .name'); do
     cog close --keep "$id" > /dev/null 2>&1 || true
   done
+  [ -z "${board:-}" ] || rex block close -s "$REX_SESSION" "$board" > /dev/null 2>&1 || true
   cog daemon stop > /dev/null 2>&1 || true
   echo "state kept for inspection: $T"
 }
@@ -143,10 +144,51 @@ has "echo1 QUIET" "$out" "quiet worker detected"
 [ "$(cog status --json | jq -r '.[] | select(.name == "echo1") | .state')" = quiet ] || fail "quiet state"
 ok "quiet"
 
-# timeout
+# timeout, and a usage error that cannot be mistaken for one
 rc cog wait --for 2s echo1
 [ "$code" = 2 ] || fail "wait returns 2 on timeout" "$out"
+rc cog wait --no-such-flag
+[ "$code" = 64 ] || fail "usage errors exit 64" "$out"
 ok "timeout"
+
+# agent hooks: exact state without waiting for the screen to go quiet
+hook() { printf '%s' "$1" | COGITOR_PROJECT="$REPO" COGITOR_WORKER=hooked cog hook; }
+state() { cog status --json | jq -r --arg n "$1" '.[] | select(.name == $n) | .state'; }
+echo "TASK: wait for hooks" | cog spawn hooked --command "sleep 600" > /dev/null
+hook '{"hook_event_name":"UserPromptSubmit"}'
+[ "$(state hooked)" = working ] || fail "prompt hook keeps the worker working"
+hook '{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}'
+[ "$(state hooked)" = waiting ] || fail "notification hook marks the worker waiting"
+rc cog wait --for 5s hooked
+has "hooked WAITING Claude needs your permission to use Bash" "$out" "wait delivers the prompt"
+hook '{"hook_event_name":"PostToolUse"}'
+[ "$(state hooked)" = working ] || fail "tool hook returns the worker to working"
+hook '{"hook_event_name":"Stop"}'
+rc cog wait --for 5s hooked
+has "hooked IDLE" "$out" "a stop without a report is delivered"
+cog tell hooked "report now" > /dev/null
+printf 'STATUS: BLOCKED\nSUMMARY: no network\n' > .cogitor/workers/hooked/report.md
+hook '{"hook_event_name":"Stop"}'
+rc cog wait --for 2s hooked
+has "hooked BLOCKED" "$out" "a stop with a report is delivered at once"
+[ "$(cog status --json | jq -r '.[] | select(.name == "hooked") | .note')" = "no network" ] || fail "summary kept"
+jq -e '.hooks.Stop[0].hooks[0].command | test("hook")' .cogitor/workers/hooked/hooks.json > /dev/null || fail "hook settings written"
+ok "hooks"
+
+# board: renders the workers, and a key press closes one
+board=$(cog up | awk '{ print $NF }')
+sleep 1.5
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+has "Needs you" "$screen" "board groups workers"
+has "no network" "$screen" "board shows the report summary"
+rex send-key -s "$REX_SESSION" -b "$board" g
+rex send-key -s "$REX_SESSION" -b "$board" x
+rex send-key -s "$REX_SESSION" -b "$board" y
+sleep 2
+closed=$(cog status --json | jq -r '[.[] | select(.status == "closed")] | length')
+[ "$closed" -ge 3 ] || fail "board closes the selected worker" "closed: $closed"
+rex send-key -s "$REX_SESSION" -b "$board" q
+ok "board"
 
 # resolving a worker from another directory, and across projects
 out=$(cd "$T" && cog status --all)
@@ -155,8 +197,8 @@ has "PROJECT" "$out" "status --all from elsewhere"
 ok "cross-project lookup"
 
 # close everything; no tab may outlive its worker
-cog close alpha asker delta echo1 > /dev/null
-left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|beta|gamma|delta|echo1)$' || true)
+cog close alpha asker delta echo1 hooked > /dev/null
+left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|beta|gamma|delta|echo1|hooked)$' || true)
 [ "$left" = 0 ] || fail "tabs left open: $left"
 rc cog spawn alpha --command "$T/agent" --spec /dev/null
 [ "$code" = 1 ] || fail "spawn refuses an existing ID"

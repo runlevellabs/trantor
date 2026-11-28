@@ -18,11 +18,13 @@ finishes it.
 
 ## M2 Board
 
-- [ ] `cogitor board`: Workers view grouped by state, redraw on store change
-- [ ] Enter jumps to the worker's tab; keys for peek, tell and close
-- [ ] `cogitor hook`: Claude Code hooks report working, waiting and stopped
-- [ ] "Needs you" state from hooks, shown on the board and delivered by `wait`
-- [ ] `cogitor up`: open the command-center layout (orchestrator left, board right)
+- [x] `cogitor board`: workers grouped by state, redrawn when the store changes
+- [x] Live preview of the selected worker's screen, or its report once it has reported
+- [x] Enter jumps to the worker's tab; `t` tells, `x` closes
+- [x] `cogitor hook`: Claude Code hooks report working, waiting and stopped
+- [x] Waiting and idle states shown on the board and delivered by `wait`
+- [x] `cogitor up`: open the board beside the orchestrator's pane
+- [ ] Hooks for Codex and Gemini workers (they fall back to quiet detection)
 
 ## M3 Jira
 

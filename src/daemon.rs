@@ -12,9 +12,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::mux::{self, PaneState};
-use crate::project::Project;
 use crate::store::{self, Store, Worker};
 use crate::util::{age, mtime, now};
+use crate::worker;
 
 const TICK: Duration = Duration::from_millis(500);
 const SLOW_EVERY: u64 = 10;
@@ -124,17 +124,11 @@ pub fn run() -> Result<()> {
 }
 
 fn check(store: &Store, w: &Worker, slow: bool) -> Result<()> {
-    let report = Project::of(w).worker_dir(&w.name).join("report.md");
     // A report younger than two seconds may still be mid-write.
-    if mtime(&report).is_some_and(|m| now() - m >= 2)
-        && let Some(status) = report_status(&report)
+    if mtime(&worker::report_path(w)).is_some_and(|m| now() - m >= 2)
+        && worker::mark_reported(store, w)?
     {
-        return store.transition(
-            w.id,
-            &[("status", &"reported"), ("report_status", &status)],
-            "reported",
-            &format!("{status} {}", report.display()),
-        );
+        return Ok(());
     }
     if !slow {
         return Ok(());
@@ -163,7 +157,7 @@ fn check(store: &Store, w: &Worker, slow: bool) -> Result<()> {
     let hash = format!("{:016x}", hasher.finish());
     let t = now();
     if hash != w.screen_hash {
-        store.update(
+        store.update_screen(
             w.id,
             &[
                 ("screen_hash", &hash),
@@ -171,7 +165,10 @@ fn check(store: &Store, w: &Worker, slow: bool) -> Result<()> {
                 ("quiet_reported", &false),
             ],
         )?;
-    } else if !w.quiet_reported && t - w.screen_since >= w.quiet_secs {
+    } else if !w.quiet_reported
+        && !matches!(w.activity.as_str(), "waiting" | "idle")
+        && t - w.screen_since >= w.quiet_secs
+    {
         store.transition(
             w.id,
             &[("quiet_reported", &true)],
@@ -184,10 +181,4 @@ fn check(store: &Store, w: &Worker, slow: bool) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-fn report_status(path: &std::path::Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let status = text.lines().next()?.strip_prefix("STATUS:")?.trim();
-    (!status.is_empty()).then(|| status.to_string())
 }

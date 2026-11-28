@@ -52,12 +52,15 @@ CREATE TABLE events (
   delivered INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX events_pending ON events(delivered, worker_id);
+", "
+ALTER TABLE workers ADD COLUMN activity TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN note TEXT NOT NULL DEFAULT '';
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
     w.effort, w.cwd, w.branch, w.backend, w.session, w.window, w.pane, w.status, \
     w.report_status, w.round, w.quiet_secs, w.screen_hash, w.screen_since, w.quiet_reported, \
-    w.env, w.spawned_at, w.updated_at";
+    w.env, w.spawned_at, w.updated_at, w.activity, w.note";
 
 pub fn home() -> PathBuf {
     if let Some(dir) = env::var_os("COGITOR_HOME") {
@@ -95,6 +98,8 @@ pub struct Worker {
     pub env: String,
     pub spawned_at: i64,
     pub updated_at: i64,
+    pub activity: String,
+    pub note: String,
 }
 
 impl Worker {
@@ -109,6 +114,8 @@ impl Worker {
     pub fn state(&self) -> String {
         match self.status.as_str() {
             "reported" => self.report_status.to_lowercase(),
+            "working" if self.activity == "waiting" => "waiting".into(),
+            "working" if self.activity == "idle" => "idle".into(),
             "working" if self.quiet_reported => "quiet".into(),
             other => other.into(),
         }
@@ -240,6 +247,18 @@ impl Store {
             .pop())
     }
 
+    pub fn worker_at(&self, root: &str, name: &str) -> Result<Option<Worker>> {
+        Ok(self
+            .select_workers("p.root = ?1 AND w.name = ?2", &[&root, &name])?
+            .pop())
+    }
+
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
     pub fn workers_named(&self, name: &str) -> Result<Vec<Worker>> {
         self.select_workers("w.name = ?1", &[&name])
     }
@@ -282,7 +301,16 @@ impl Store {
     }
 
     pub fn update(&self, id: i64, sets: &[(&str, &dyn ToSql)]) -> Result<()> {
-        let t = now();
+        self.write(id, sets, now())
+    }
+
+    // Screen bookkeeping must not move updated_at, which the board shows as
+    // the time a worker has spent in its current state.
+    pub fn update_screen(&self, id: i64, sets: &[(&str, &dyn ToSql)]) -> Result<()> {
+        self.write(id, sets, 0)
+    }
+
+    fn write(&self, id: i64, sets: &[(&str, &dyn ToSql)], t: i64) -> Result<()> {
         let mut sql = String::from("UPDATE workers SET ");
         let mut args: Vec<&dyn ToSql> = Vec::new();
         for (col, value) in sets {
@@ -290,7 +318,7 @@ impl Store {
             sql.push_str(&format!("{col} = ?{}, ", args.len()));
         }
         args.push(&t);
-        sql.push_str(&format!("updated_at = ?{} ", args.len()));
+        sql.push_str(&format!("updated_at = MAX(updated_at, ?{}) ", args.len()));
         args.push(&id);
         sql.push_str(&format!("WHERE id = ?{}", args.len()));
         self.conn.execute(&sql, &args[..])?;
@@ -343,7 +371,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT e.seq, w.project_id, p.name, w.name, e.detail FROM events e \
              JOIN workers w ON w.id = e.worker_id JOIN projects p ON p.id = w.project_id \
-             WHERE e.delivered = 0 AND e.kind IN ('reported', 'dead', 'quiet') ORDER BY e.seq",
+             WHERE e.delivered = 0 AND e.kind IN ('reported', 'dead', 'quiet', 'waiting', 'idle') ORDER BY e.seq",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -399,5 +427,7 @@ fn worker_from(r: &Row) -> rusqlite::Result<Worker> {
         env: r.get(21)?,
         spawned_at: r.get(22)?,
         updated_at: r.get(23)?,
+        activity: r.get(24)?,
+        note: r.get(25)?,
     })
 }

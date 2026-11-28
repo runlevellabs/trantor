@@ -1,7 +1,9 @@
 mod agent;
+mod board;
 mod cleanup;
 mod daemon;
 mod git;
+mod hook;
 mod mux;
 mod project;
 mod store;
@@ -91,6 +93,13 @@ enum Cmd {
     },
     /// Print the project's state directory
     Dir,
+    /// Show every worker in every project, live
+    Board,
+    /// Open the board beside this pane
+    Up,
+    /// Record a worker state change; called by agent CLI hooks
+    #[command(hide = true)]
+    Hook,
     /// Manage the background daemon
     Daemon {
         #[command(subcommand)]
@@ -198,6 +207,11 @@ fn run() -> Result<u8> {
             }
             return Ok(0);
         }
+        // A broken hook must never stop the agent that called it.
+        Cmd::Hook => {
+            let _ = hook::run();
+            return Ok(0);
+        }
         _ => daemon::ensure()?,
     }
 
@@ -298,7 +312,9 @@ fn run() -> Result<u8> {
             state_days,
         } => cleanup::clean(store, &ctx.project()?, dry_run, state_days)?,
         Cmd::Dir => println!("{}", ctx.project()?.dir().display()),
-        Cmd::Daemon { .. } => unreachable!(),
+        Cmd::Board => board::run()?,
+        Cmd::Up => worker::up()?,
+        Cmd::Daemon { .. } | Cmd::Hook => unreachable!(),
     }
     Ok(0)
 }

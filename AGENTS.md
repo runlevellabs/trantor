@@ -51,6 +51,8 @@ src/worker.rs     spawn, tell, peek, key, wait, status, close
 src/agent.rs      how each agent CLI is launched
 src/cleanup.rs    worktree, branch and state cleanup
 src/daemon.rs     background loop that turns reports and pane state into events
+src/hook.rs       state changes reported by agent CLI hooks
+src/board.rs      the board TUI
 src/git.rs        git calls, argv only
 src/util.rs       time, paths, subprocess and table helpers
 src/mux/          terminal backends behind the Backend trait

@@ -58,6 +58,58 @@ SUMMARY: <one or two sentences>
 The first line must be the STATUS line. Keep the report short; no file or log dumps.
 ";
 
+pub fn report_path(w: &Worker) -> PathBuf {
+    Project::of(w).worker_dir(&w.name).join("report.md")
+}
+
+fn read_report(path: &Path) -> Option<(String, String)> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let status = lines.next()?.strip_prefix("STATUS:")?.trim().to_string();
+    let summary = lines
+        .find_map(|l| l.strip_prefix("SUMMARY:"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    (!status.is_empty()).then_some((status, summary))
+}
+
+pub fn mark_reported(store: &Store, w: &Worker) -> Result<bool> {
+    let path = report_path(w);
+    let Some((status, summary)) = read_report(&path) else {
+        return Ok(false);
+    };
+    store.transition(
+        w.id,
+        &[
+            ("status", &"reported"),
+            ("report_status", &status),
+            ("activity", &""),
+            ("note", &summary),
+        ],
+        "reported",
+        &format!("{status} {}", path.display()),
+    )?;
+    Ok(true)
+}
+
+fn write_hooks(path: &Path) -> Result<()> {
+    let exe = env::current_exe()?;
+    let run = serde_json::json!([{ "hooks": [{
+        "type": "command",
+        "command": format!("'{}' hook", exe.display()),
+        "timeout": 5
+    }] }]);
+    let hooks = serde_json::json!({ "hooks": {
+        "UserPromptSubmit": run,
+        "PostToolUse": run,
+        "Notification": run,
+        "Stop": run
+    } });
+    fs::write(path, serde_json::to_string_pretty(&hooks)?)?;
+    Ok(())
+}
+
 pub struct SpawnOpts {
     pub id: String,
     pub provider: Option<String>,
@@ -151,6 +203,7 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         cwd: &cwd,
         worker_dir: &wdir,
         worktree: o.worktree,
+        hooks: &wdir.join("hooks.json"),
     })?;
 
     let mut branch = String::new();
@@ -177,8 +230,15 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         .replace("{extra}", &extra_protocol());
     fs::write(&spec, format!("{}\n{protocol}", spec_text.trim_end()))?;
 
+    write_hooks(&wdir.join("hooks.json"))?;
+
     let mut env = user_env.clone();
+    env.extend(inherited_env());
     env.push(("COGITOR_WORKER".into(), id.to_string()));
+    env.push((
+        "COGITOR_PROJECT".into(),
+        project.root.to_string_lossy().into_owned(),
+    ));
     env.push(("COGITOR_SPEC".into(), spec.to_string_lossy().into_owned()));
     env.push(("COGITOR_REPORT".into(), report.to_string_lossy().into_owned()));
 
@@ -189,6 +249,8 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         cwd: &cwd,
         argv: &launch.argv,
         env: &env,
+        beside: None,
+        keep_open: true,
     })?;
 
     let env_json = serde_json::to_string(&user_env.iter().cloned().collect::<BTreeMap<_, _>>())?;
@@ -251,6 +313,8 @@ pub fn tell(store: &Store, w: &Worker, text: &str) -> Result<()> {
             ("round", &round),
             ("status", &"working"),
             ("report_status", &""),
+            ("activity", &""),
+            ("note", &""),
             ("screen_hash", &""),
             ("screen_since", &now()),
             ("quiet_reported", &false),
@@ -294,6 +358,7 @@ pub fn key(store: &Store, w: &Worker, keys: &[String]) -> Result<()> {
     store.update(
         w.id,
         &[
+            ("activity", &""),
             ("screen_hash", &""),
             ("screen_since", &now()),
             ("quiet_reported", &false),
@@ -371,6 +436,31 @@ pub fn init(store: &Store, project: &Project) -> Result<()> {
     println!("project: {}", project.root.display());
     println!();
     status(store, Some(project), false)
+}
+
+// A pane starts from the login environment, not from this process, so a
+// state directory chosen here has to be handed on by name.
+fn inherited_env() -> Vec<(String, String)> {
+    env::var("COGITOR_HOME")
+        .map(|home| vec![("COGITOR_HOME".to_string(), home)])
+        .unwrap_or_default()
+}
+
+pub fn up() -> Result<()> {
+    let (backend, session) = mux::current()?;
+    let here = mux::current_pane()?;
+    let exe = env::current_exe()?.to_string_lossy().into_owned();
+    let pane = mux::get(backend)?.spawn(&Spawn {
+        session: &session,
+        label: "board",
+        cwd: &env::current_dir()?,
+        argv: &[exe, "board".into()],
+        env: &inherited_env(),
+        beside: Some(&here),
+        keep_open: false,
+    })?;
+    println!("board opened to the right of this pane: {}", pane.pane);
+    Ok(())
 }
 
 pub fn wait(store: &Store, scope: &Scope, limit: i64, many_projects: bool) -> Result<u8> {

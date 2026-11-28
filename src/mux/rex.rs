@@ -24,8 +24,16 @@ fn on(pane: &Pane, verb: &[&str]) -> Command {
 impl Backend for Rex {
     fn spawn(&self, req: &Spawn) -> Result<Pane> {
         let mut cmd = rex();
-        cmd.args(["window", "new", "-s", req.session, req.label])
-            .args(["--focus=false", "--keep-open", "--json", "-c"])
+        match req.beside {
+            Some(anchor) => cmd
+                .args(["split", "-s", req.session, "-b", anchor])
+                .args(["--split=right", "--ratio", "45", "--label", req.label]),
+            None => cmd.args(["window", "new", "-s", req.session, req.label]),
+        };
+        if req.keep_open {
+            cmd.arg("--keep-open");
+        }
+        cmd.args(["--focus=false", "--json", "-c"])
             .arg(req.cwd)
             .arg("--");
         if !req.env.is_empty() {
@@ -35,9 +43,7 @@ impl Backend for Rex {
         cmd.args(req.argv);
         let out = run(&mut cmd).context("rex could not open a tab")?;
         let created: Value = serde_json::from_str(&out).context("rex returned unreadable JSON")?;
-        let window = created["window_id"]
-            .as_str()
-            .context("rex did not return a window ID")?;
+        let window = created["window_id"].as_str().unwrap_or_default();
         let block = created["block_ids"][0]
             .as_str()
             .context("rex did not return a block ID")?;
