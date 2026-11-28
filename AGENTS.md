@@ -71,11 +71,12 @@ worktrees and the ledger; it ignores itself in git.
 
 ```sh
 cargo build
-scripts/e2e            # inside a Rex pane; uses a throwaway repo and state
+scripts/e2e            # needs a running Rex; uses a throwaway repo and state
 ```
 
-`scripts/e2e` opens and closes tabs in the current Rex session. That is
-expected; leave them to it.
+`scripts/e2e` creates a Rex session of its own, runs its tabs there and kills
+that session when it exits, pass or fail. It never touches your session, so
+several runs can go at once.
 
 ## Cogitor builds itself
 

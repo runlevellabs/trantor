@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Live end-to-end run. Drives real tabs in the current Rex session with stub
-# agents, in a throwaway repository and state directory. Needs rex, git and jq.
+# Live end-to-end run. Drives real tabs in a Rex session of its own with stub
+# agents, in a throwaway repository and state directory. Needs a running Rex
+# server, git and jq.
 set -euo pipefail
 
-[ -n "${REX_SESSION:-}" ] || { echo "e2e: run this inside a Rex pane" >&2; exit 1; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${COGITOR_BIN:-$here/target/debug/cogitor}
 [ -x "$BIN" ] || { echo "e2e: build first: cargo build" >&2; exit 1; }
+rex ls --autostart=false > /dev/null || { echo "e2e: start Rex first" >&2; exit 1; }
 
 T=$(mktemp -d)
 export COGITOR_HOME="$T/home"
@@ -51,11 +52,16 @@ finish() {
   for id in $(cog status --all --json 2>/dev/null | jq -r '.[] | select(.status != "closed") | .name'); do
     cog close --keep "$id" > /dev/null 2>&1 || true
   done
-  [ -z "${board:-}" ] || rex block close -s "$REX_SESSION" "$board" > /dev/null 2>&1 || true
   cog daemon stop > /dev/null 2>&1 || true
+  [ -z "${session:-}" ] || rex kill "$session" > /dev/null 2>&1 || true
   echo "state kept for inspection: $T"
 }
 trap finish EXIT
+
+created=$(rex new --autostart=false "e2e-$(basename "$T")" -c "$T" --json)
+session=$(printf '%s' "$created" | jq -er '.session_id')
+REX_BLOCK=$(printf '%s' "$created" | jq -er '.initial_windows[0].block_ids[0]')
+export REX_SESSION=$session REX_BLOCK
 
 # init
 out=$(cog init)
