@@ -33,10 +33,24 @@ done
 EOF
 chmod +x "$T/agent"
 
+# A stub gh first on PATH: prints $GH_STUB/<branch with / as _>.json, or no PRs.
+export GH_STUB="$T/gh"
+mkdir -p "$T/bin" "$GH_STUB"
+cat > "$T/bin/gh" <<'EOF'
+#!/bin/sh
+head=
+while [ $# -gt 0 ]; do [ "$1" = --head ] && head=$2; shift; done
+f="$GH_STUB/$(printf %s "$head" | tr / _).json"
+if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi
+EOF
+chmod +x "$T/bin/gh"
+export PATH="$T/bin:$PATH"
+
 REPO="$T/repo"
 git init -q -b main "$REPO"
 cd "$REPO"
 git commit -q --allow-empty -m init
+git remote add origin https://github.com/example/e2e.git
 REPO=$(pwd -P)
 
 pass=0
@@ -226,7 +240,7 @@ ok "close"
 ISSUES="$T/issues.json"
 cat > "$ISSUES" <<'EOF'
 [
-  {"key": "TK-1", "title": "First ticket", "status": "To Do", "category": "todo", "kind": "Task", "description": "Do the first thing."},
+  {"key": "TK-1", "title": "First ticket", "status": "To Do", "category": "todo", "kind": "Task", "description": "Do the first thing.", "review": "In Review"},
   {"key": "TK-2", "title": "Second ticket", "status": "To Do", "category": "todo", "kind": "Bug", "description": ""},
   {"key": "OT-1", "title": "Other project", "status": "To Do", "category": "todo", "kind": "Task", "description": ""}
 ]
@@ -256,8 +270,62 @@ has "already has a worker" "$out" "second start focuses the worker"
 [ "$(cog status --json | jq '[.[] | select(.name == "tk-1")] | length')" = 1 ] || fail "second start spawns nothing"
 ok "start again focuses"
 
+# pull requests from the stub gh: stored, shown, announced once per PR
+pr() {
+  printf '[{"number": %s, "url": "https://github.com/example/e2e/pull/%s", "state": "%s", "isDraft": %s, "headRefOid": "abc123", "statusCheckRollup": %s}]\n' \
+    "$2" "$2" "$3" "$4" "$5" > "$GH_STUB/$(printf %s "$1" | tr / _).json"
+}
+wfield() { cog status --json | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]'; }
+await() {
+  for _ in $(seq 40); do [ "$(wfield "$1" "$2")" = "$3" ] && return 0; sleep 0.5; done
+  fail "$4" "$2 is $(wfield "$1" "$2")"
+}
+comments() { jq -r --arg k "$1" '.[] | select(.key == $k) | .comments // [] | length' "$ISSUES"; }
+await_comments() {
+  for _ in $(seq 40); do [ "$(comments "$1")" = "$2" ] && return 0; sleep 0.5; done
+  fail "$3" "comments: $(comments "$1")"
+}
+PASSING='[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"__typename": "StatusContext", "state": "SUCCESS"}]'
+FAILING='[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]'
+PENDING='[{"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}]'
+
+pr cogitor/TK-1 12 OPEN true '[]'
+await tk-1 pr_draft true "a draft pull request is stored"
+sleep 2
+[ "$(comments TK-1)" = 0 ] || fail "a draft is not announced"
+[ "$(fstatus TK-1)" = "In Progress" ] || fail "a draft leaves the ticket where it is"
+pr cogitor/TK-1 12 OPEN false "$PASSING"
+await tk-1 pr_checks passing "checks summed up as passing"
+await_comments TK-1 1 "the ticket gets one comment"
+has "Pull request #12: https://github.com/example/e2e/pull/12" "$(jq -r '.[] | select(.key == "TK-1") | .comments[0]' "$ISSUES")" "the comment carries the URL"
+[ "$(fstatus TK-1)" = "In Review" ] || fail "the ticket moves to review"
+[ "$(wfield tk-1 pr_number)" = 12 ] || fail "status --json has the number"
+[ "$(wfield tk-1 pr_state)" = open ] || fail "status --json has the state"
+[ "$(wfield tk-1 pr_head)" = abc123 ] || fail "status --json has the head commit"
+[ "$(wfield tk-1 pr_url)" = https://github.com/example/e2e/pull/12 ] || fail "status --json has the URL"
+pr cogitor/TK-1 12 OPEN false "$FAILING"
+await tk-1 pr_checks failing "checks summed up as failing"
+sleep 2
+[ "$(comments TK-1)" = 1 ] || fail "a pull request is announced once"
+ok "pull request tracked and announced"
+
+board=$(cog up | awk '{ print $NF }')
+sleep 1.5
+has "#12 failing" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "board shows the PR on the worker row"
+rex send-key -s "$REX_SESSION" -b "$board" 2
+sleep 0.5
+has "#12 failing" "$(rex capture -s "$REX_SESSION" -b "$board" --trim | grep TK-1)" "board shows the PR on the issue row"
+rex send-key -s "$REX_SESSION" -b "$board" q
+board=
+ok "board shows the PR"
+
 cog start TK-2 --command "$T/agent" > /dev/null
 rc cog wait --for 30s tk-2
+pr cogitor/TK-2 13 OPEN false "$PENDING"
+await tk-2 pr_checks pending "checks summed up as pending"
+await_comments TK-2 1 "a ticket without a review step still gets the comment"
+[ "$(fstatus TK-2)" = "In Progress" ] || fail "a workflow without review leaves the ticket where it is"
+ok "no review step"
 echo wip > .cogitor/worktrees/tk-2/wip.txt
 jq '(.[] | select(.key == "TK-1" or .key == "TK-2")) |= (.status = "Done" | .category = "done")' \
   "$ISSUES" > "$T/issues.next"

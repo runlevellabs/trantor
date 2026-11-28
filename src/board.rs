@@ -88,6 +88,17 @@ fn color(state: &str) -> Color {
     }
 }
 
+fn pr_color(pr: &str) -> Color {
+    match pr.rsplit(' ').next().unwrap_or_default() {
+        "passing" => Color::Green,
+        "failing" => Color::Red,
+        "pending" => Color::Yellow,
+        "merged" => Color::Magenta,
+        "open" => Color::Reset,
+        _ => Color::DarkGray,
+    }
+}
+
 fn clip(s: &str, width: usize) -> String {
     if s.chars().count() <= width {
         return s.to_string();
@@ -318,6 +329,7 @@ impl Board {
         let name_w = widest(|w| w.name.chars().count());
         let project_w = widest(|w| w.project.chars().count());
         let model_w = widest(|w| w.model.chars().count());
+        let pr_w = widest(|w| w.pr().chars().count());
         let t = now();
         for (i, w) in self.workers.iter().enumerate() {
             let g = worker_group(w);
@@ -351,6 +363,13 @@ impl Board {
                 ),
                 DIM,
             ));
+            if pr_w > 0 {
+                let pr = w.pr();
+                spans.push(Span::styled(
+                    format!("{pr:<pr_w$}  "),
+                    Style::new().fg(pr_color(&pr)),
+                ));
+            }
             let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
             spans.push(Span::raw(clip(&w.note, width.saturating_sub(used + 1))));
             lines.push(Line::from(spans));
@@ -380,14 +399,25 @@ impl Board {
                 format!("  {status:<status_w$}  ")
             }
         };
-        let room = width.saturating_sub(key_w + 14 + middle("", "").chars().count());
+        // The ticket's own status already says where it stands; a worker
+        // that has closed adds nothing, so only an open one is shown.
+        let open = |i: &IssueRow| worker_for(&self.everyone, i).filter(|w| w.status != "closed");
+        let pr_w = self
+            .issues
+            .iter()
+            .filter_map(|i| open(i).map(|w| w.pr().chars().count()))
+            .max()
+            .unwrap_or(0);
+        let pr_col = if pr_w > 0 { pr_w + 2 } else { 0 };
+        let room = width.saturating_sub(key_w + 14 + pr_col + middle("", "").chars().count());
         let header = Line::styled(
             format!(
-                "  {:<key_w$}  {:<room$}{}{:<9}",
+                "  {:<key_w$}  {:<room$}{}{:<9}{}",
                 "KEY",
                 "TITLE",
                 middle("STATUS", "PROJECT"),
-                "WORKER"
+                "WORKER",
+                if pr_w > 0 { "  PR" } else { "" }
             ),
             DIM,
         );
@@ -401,13 +431,9 @@ impl Board {
             if on {
                 at = lines.len();
             }
-            // The ticket's own status already says where it stands; a worker
-            // that has closed adds nothing, so only an open one is shown.
-            let worker = worker_for(&self.everyone, i)
-                .filter(|w| w.status != "closed")
-                .map(|w| w.state())
-                .unwrap_or_default();
-            lines.push(Line::from(vec![
+            let worker = open(i).map(|w| w.state()).unwrap_or_default();
+            let pr = open(i).map(|w| w.pr()).unwrap_or_default();
+            let mut spans = vec![
                 Span::raw(if on { "› " } else { "  " }),
                 Span::styled(format!("{:<key_w$}  ", i.issue.key), DIM),
                 Span::styled(
@@ -416,7 +442,11 @@ impl Board {
                 ),
                 Span::styled(middle(&i.issue.status, &i.project), DIM),
                 Span::styled(format!("{worker:<9}"), Style::new().fg(color(&worker))),
-            ]));
+            ];
+            if pr_w > 0 {
+                spans.push(Span::styled(format!("  {pr}"), Style::new().fg(pr_color(&pr))));
+            }
+            lines.push(Line::from(spans));
         }
         (Some(header), lines, at)
     }
