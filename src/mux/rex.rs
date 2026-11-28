@@ -78,8 +78,25 @@ impl Backend for Rex {
         run(&mut on(pane, &["send-key"]).arg(key)).map(drop)
     }
 
+    // rex focus only moves the session's own focus; the app keeps showing
+    // whatever it showed until a client action tells it to go there.
     fn focus(&self, pane: &Pane) -> Result<()> {
-        run(rex().args(["focus", "-s", &pane.session, &pane.pane])).map(drop)
+        let out = run(rex()
+            .args(["block", "inspect", "-s", &pane.session, &pane.pane])
+            .arg("--json"))?;
+        let found: Value = serde_json::from_str(&out).context("rex returned unreadable JSON")?;
+        let window = found["block"]["window_id"]
+            .as_str()
+            .context("the worker's pane is in no tab")?;
+        run(rex().args(["focus", "-s", &pane.session, &pane.pane]))?;
+        run(rex().args([
+            "do",
+            "session.select",
+            &format!("session_id={}", pane.session),
+            &format!("window_id={window}"),
+        ]))
+        .context("the Rex app did not switch to the worker")?;
+        Ok(())
     }
 
     fn close(&self, pane: &Pane) -> Result<()> {

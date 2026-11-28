@@ -28,13 +28,20 @@ pub struct Launch {
     pub effort: String,
 }
 
+pub fn canonical(provider: &str) -> &str {
+    match provider {
+        "codex" | "openai" => "gpt",
+        p => p,
+    }
+}
+
 pub fn launch(r: &Request) -> Result<Launch> {
-    let provider = match (r.provider, r.command) {
+    let provider = match (r.provider.map(canonical), r.command) {
         (None | Some("custom"), Some(_)) => "custom",
         (Some("custom"), None) => bail!("the custom provider needs --command"),
         (Some(p), Some(_)) => bail!("--command cannot be combined with --provider {p}"),
         (None | Some("claude"), None) => "claude",
-        (Some("gpt" | "codex" | "openai"), None) => "gpt",
+        (Some("gpt"), None) => "gpt",
         (Some("gemini"), None) => "gemini",
         (Some(p), None) => bail!("unknown provider: {p} (use claude, gpt, gemini or --command)"),
     };
@@ -110,8 +117,8 @@ pub fn launch(r: &Request) -> Result<Launch> {
         _ => {
             need("gemini")?;
             let permission = permission(r, "COGITOR_GEMINI_PERMISSION", "auto_edit");
-            if effort.take().is_some() {
-                eprintln!("note: the gemini CLI has no effort flag; ignoring --effort");
+            if let Some(e) = effort.take() {
+                eprintln!("note: the gemini CLI has no effort flag; ignoring effort {e}");
             }
             push(&["gemini"]);
             if let Some(m) = &model {

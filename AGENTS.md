@@ -47,7 +47,8 @@ Linear, and finished work cleans up after itself.
 
 ```text
 src/main.rs       CLI surface and dispatch
-src/store.rs      SQLite state: projects, workers, events
+src/store.rs      SQLite state: projects, workers, events, settings
+src/settings.rs   user settings: keys, defaults, allowed values, cogitor config
 src/project.rs    project root and the per-project .cogitor/ directory
 src/worker.rs     spawn, tell, peek, key, wait, status, close
 src/agent.rs      how each agent CLI is launched

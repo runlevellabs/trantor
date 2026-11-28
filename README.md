@@ -121,7 +121,32 @@ stays, and the board says why.
 
 `cogitor link` shows issues assigned to you or to nobody; `--jql` sets another
 filter. On the board, `2` or Tab opens the Issues view: Enter starts or
-focuses, `o` opens the ticket in the browser, `s` syncs now.
+focuses, `o` opens the issue's pull request (or the ticket, see `open.target`
+below), `s` syncs now.
+
+### Settings
+
+```sh
+cogitor config                          # every setting; defaults are marked
+cogitor config worker.effort            # print one
+cogitor config worker.model claude-opus-5-5
+cogitor config --unset worker.model     # back to the default
+```
+
+| Key | Values | Default |
+|---|---|---|
+| `worker.provider` | `claude`, `gpt`, `gemini` | `claude` |
+| `worker.model` | an exact model ID | the provider's default |
+| `worker.effort` | `medium`, `high`, `xhigh` | `high` (gpt and gemini: the CLI's own) |
+| `workers.per_tab` | 1 to 8 | 4 |
+| `open.target` | `pr`, `ticket` | `pr` |
+
+`spawn` and `start` use these when `--provider`, `--model` or `--effort` is
+missing; a flag always wins. The model and effort apply only to the configured
+provider. `COGITOR_CLAUDE_MODEL` still sets the Claude model when
+`worker.model` is unset. On the board, `4` opens the Settings view: `←`/`→`
+or Enter change a value, Enter on the model edits it, and an empty model
+restores the default.
 
 The macOS `security` prompt cuts a pasted secret at 128 characters, which is
 shorter than an Atlassian token; pass the token as shown instead.
@@ -132,7 +157,8 @@ shorter than an Atlassian token; pass the token as shown instead.
 |---|---|
 | `COGITOR_HOME` | State directory (default `~/.local/state/cogitor`) |
 | `COGITOR_TRASH` | Command that moves a path to the Trash (default `trash`, then `gio trash`) |
-| `COGITOR_CLAUDE_MODEL` | Default model for Claude workers |
+| `COGITOR_CLAUDE_MODEL` | Default model for Claude workers when `worker.model` is unset |
+| `COGITOR_OPENER` | Command the board's `o` key opens URLs with (default `open`, then `xdg-open`) |
 | `COGITOR_TRACKER_TOKEN` | Tracker token, for machines without a keychain |
 
 Extra rules for every worker go in `~/.config/cogitor/protocol.md`; cogitor
