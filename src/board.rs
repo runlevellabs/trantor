@@ -17,6 +17,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::daemon;
 use crate::mux;
+use crate::settings::{self, Setting};
 use crate::store::{IssueRow, Store, Worker};
 use crate::task::worker_for;
 use crate::util::{age, local_day, now, which};
@@ -50,6 +51,7 @@ enum Mode {
     Normal,
     Tell(String),
     Close,
+    Edit(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,6 +59,7 @@ enum View {
     Workers,
     Issues,
     Today,
+    Settings,
 }
 
 #[derive(Clone)]
@@ -87,6 +90,8 @@ struct Board {
     worker_at: Option<i64>,
     issue_at: Option<String>,
     today_at: Option<String>,
+    settings: Vec<Option<String>>,
+    setting_at: usize,
     show_closed: bool,
     version: i64,
     preview: (i64, String),
@@ -246,13 +251,51 @@ impl Board {
         self.today_at = keep(&self.today, &today, &self.today_at, TodayRow::id);
         self.today = today;
         self.day = day;
+        self.load_settings()?;
         self.retarget();
         Ok(())
     }
 
+    fn load_settings(&mut self) -> Result<()> {
+        self.settings = settings::ALL
+            .iter()
+            .map(|s| self.store.setting(s.key))
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    fn value(&self, key: &str) -> &str {
+        let Some(i) = settings::ALL.iter().position(|s| s.key == key) else {
+            return "";
+        };
+        match self.settings.get(i) {
+            Some(Some(v)) => v,
+            _ => settings::ALL[i].default,
+        }
+    }
+
+    fn change(&mut self, delta: isize, edit: bool) {
+        let i = self.setting_at;
+        let s = &settings::ALL[i];
+        match s.next(self.settings[i].as_deref(), delta) {
+            Some(v) => self.save(s, Some(v)),
+            None if edit => self.mode = Mode::Edit(self.settings[i].clone().unwrap_or_default()),
+            None => {}
+        }
+    }
+
+    fn save(&mut self, s: &Setting, value: Option<&str>) {
+        let saved = settings::set(&self.store, s.key, value).and_then(|_| self.load_settings());
+        self.flash = match saved {
+            Ok(()) if value.is_none() => format!("{} = {} (default)", s.key, s.shown(None)),
+            Ok(()) => format!("{} = {}", s.key, s.shown(value)),
+            Err(e) => e.to_string(),
+        };
+    }
+
     fn issue(&self) -> Option<&IssueRow> {
         match self.view {
-            View::Workers => None,
+            View::Workers | View::Settings => None,
             View::Issues => {
                 let at = self.issue_at.as_ref()?;
                 self.issues.iter().find(|i| issue_id(i) == *at)
@@ -271,6 +314,7 @@ impl Board {
             View::Workers => self.workers.iter().find(|w| Some(w.id) == self.worker_at),
             View::Issues => worker_for(&self.everyone, self.issue()?),
             View::Today => self.today_row()?.worker.as_ref(),
+            View::Settings => None,
         }
     }
 
@@ -311,6 +355,10 @@ impl Board {
                     self.today_at = Some(next);
                 }
             }
+            View::Settings => {
+                let last = settings::ALL.len() as isize - 1;
+                self.setting_at = (self.setting_at as isize).saturating_add(delta).clamp(0, last) as usize;
+            }
         }
         self.retarget();
     }
@@ -318,6 +366,7 @@ impl Board {
     fn run(&mut self, label: String, program: Option<String>, args: Vec<String>) {
         self.flash = format!("{label}…");
         let tx = self.tx.clone();
+        let done = label;
         thread::spawn(move || {
             let program = match program {
                 Some(p) => Ok(p.into()),
@@ -335,7 +384,7 @@ impl Board {
                 }
                 Err(e) => e.to_string(),
             };
-            let _ = tx.send(Msg::Flash(text));
+            let _ = tx.send(Msg::Flash(if text.is_empty() { done } else { text }));
         });
     }
 
@@ -371,19 +420,24 @@ impl Board {
     }
 
     fn open(&mut self) {
-        let ready = self
+        let pr = self
             .subject()
-            .and_then(merge_url)
-            .filter(|_| self.view == View::Today)
-            .map(|url| ("open pull request", url.to_string()));
+            .filter(|w| !w.pr_url.is_empty())
+            .map(|w| (format!("pull request #{}", w.pr_number), w.pr_url.clone()));
         let ticket = self
             .issue()
-            .map(|i| ("open ticket", i.issue.url.clone()));
-        let Some((label, url)) = ready.or(ticket) else {
+            .map(|i| (format!("ticket {}", i.issue.key), i.issue.url.clone()));
+        let pick = match self.value("open.target") {
+            "ticket" => ticket.or(pr),
+            _ => pr.or(ticket),
+        };
+        let Some((what, url)) = pick else {
             return;
         };
-        let opener = if which("open").is_some() { "open" } else { "xdg-open" };
-        self.run(label.into(), Some(opener.into()), vec![url]);
+        let opener = env::var("COGITOR_OPENER").unwrap_or_else(|_| {
+            if which("open").is_some() { "open" } else { "xdg-open" }.into()
+        });
+        self.run(format!("opened {what}"), Some(opener), vec![url]);
     }
 
     fn key(&mut self, k: KeyEvent) -> Result<bool> {
@@ -396,12 +450,20 @@ impl Board {
                 KeyCode::Char('1') => self.view = View::Workers,
                 KeyCode::Char('2') => self.view = View::Issues,
                 KeyCode::Char('3') => self.view = View::Today,
+                KeyCode::Char('4') => self.view = View::Settings,
                 KeyCode::Tab => {
                     self.view = match self.view {
                         View::Workers => View::Issues,
                         View::Issues => View::Today,
-                        View::Today => View::Workers,
+                        View::Today => View::Settings,
+                        View::Settings => View::Workers,
                     }
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if self.view == View::Settings => {
+                    self.change(1, k.code == KeyCode::Enter)
+                }
+                KeyCode::Left | KeyCode::Char('h') if self.view == View::Settings => {
+                    self.change(-1, false)
                 }
                 KeyCode::Char('j') | KeyCode::Down => self.step(1),
                 KeyCode::Char('k') | KeyCode::Up => self.step(-1),
@@ -441,6 +503,22 @@ impl Board {
                     self.act("close", None);
                 }
             }
+            Mode::Edit(mut text) => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let value = text.trim();
+                    self.save(&settings::ALL[self.setting_at], (!value.is_empty()).then_some(value));
+                }
+                KeyCode::Backspace => {
+                    text.pop();
+                    self.mode = Mode::Edit(text);
+                }
+                KeyCode::Char(c) => {
+                    text.push(c);
+                    self.mode = Mode::Edit(text);
+                }
+                _ => self.mode = Mode::Edit(text),
+            },
         }
         self.retarget();
         Ok(false)
@@ -673,6 +751,43 @@ impl Board {
         (Some(header), lines, at)
     }
 
+    fn settings_lines(&self) -> (Option<Line<'static>>, Vec<Line<'static>>, usize) {
+        let label_w = settings::ALL.iter().map(|s| s.label.len()).max().unwrap_or(0);
+        let shown: Vec<String> = settings::ALL
+            .iter()
+            .zip(&self.settings)
+            .map(|(s, v)| s.shown(v.as_deref()))
+            .collect();
+        let value_w = shown.iter().map(|v| v.chars().count()).max().unwrap_or(0).max(5);
+        let header = Line::styled(
+            format!("  {:<label_w$}  {:<value_w$}  {:<9}  CHOICES", "SETTING", "VALUE", ""),
+            DIM,
+        );
+        let choices: Vec<String> = settings::ALL
+            .iter()
+            .map(|s| match s.choices {
+                [] => "enter to edit".to_string(),
+                [first, .., last] if s.choices.len() > 4 => format!("{first}–{last}"),
+                choices => choices.join(" · "),
+            })
+            .collect();
+        let choices_w = choices.iter().map(|c| c.chars().count()).max().unwrap_or(0);
+        let mut lines = Vec::new();
+        for (i, (s, value)) in settings::ALL.iter().zip(&shown).enumerate() {
+            let on = i == self.setting_at;
+            let choices = &choices[i];
+            let unset = self.settings.get(i).is_none_or(Option::is_none);
+            lines.push(Line::from(vec![
+                Span::raw(if on { "› " } else { "  " }),
+                Span::styled(format!("{:<label_w$}  ", s.label), if on { BOLD } else { Style::new() }),
+                Span::raw(format!("{value:<value_w$}  ")),
+                Span::styled(format!("{:<9}  ", if unset { "(default)" } else { "" }), DIM),
+                Span::styled(format!("{choices:<choices_w$}  {}", s.key), DIM),
+            ]));
+        }
+        (Some(header), lines, self.setting_at)
+    }
+
     fn draw(&self, f: &mut Frame) {
         let [head, list, preview, foot] = Layout::vertical([
             Constraint::Length(2),
@@ -693,6 +808,8 @@ impl Board {
                 tab(View::Issues, "2 Issues"),
                 Span::raw("   "),
                 tab(View::Today, "3 Today"),
+                Span::raw("   "),
+                tab(View::Settings, "4 Settings"),
             ])),
             head,
         );
@@ -724,6 +841,7 @@ impl Board {
             }
             View::Issues => self.issue_lines(list.width as usize),
             View::Today => self.today_lines(list.width as usize),
+            View::Settings => self.settings_lines(),
         };
         let list = match header {
             Some(header) => {
@@ -742,15 +860,16 @@ impl Board {
         let name = self.subject().map(|w| w.name.as_str()).unwrap_or_default();
         let footer = match (&self.mode, self.view) {
             (Mode::Normal, view) => Line::from(vec![
+                Span::raw(if self.flash.is_empty() { String::new() } else { format!(" {} ·", self.flash) }),
                 Span::styled(
                     match view {
                         View::Workers => " enter focus · t tell · x close · a closed · tab issues · q quit",
                         View::Issues => " enter start/focus · o open · s sync · t tell · x close · tab today · q quit",
-                        View::Today => " enter focus/start · o open · t tell · x close · tab workers · q quit",
+                        View::Today => " enter focus/start · o open · t tell · x close · tab settings · q quit",
+                        View::Settings => " ←/→ change · enter next/edit · tab workers · q quit",
                     },
                     DIM,
                 ),
-                Span::raw(format!("   {}", self.flash)),
             ]),
             (Mode::Tell(text), _) => Line::from(vec![
                 Span::styled(format!(" tell {name} › "), BOLD),
@@ -760,6 +879,11 @@ impl Board {
                 format!(" close {name} and clean up? y to confirm"),
                 Style::new().fg(Color::Yellow),
             ),
+            (Mode::Edit(text), _) => Line::from(vec![
+                Span::styled(format!(" {} › ", settings::ALL[self.setting_at].key), BOLD),
+                Span::raw(format!("{text}█")),
+                Span::styled("   enter saves · empty restores the default · esc cancels", DIM),
+            ]),
         };
         f.render_widget(Paragraph::new(footer), foot);
     }
@@ -884,6 +1008,8 @@ pub fn run() -> Result<()> {
         worker_at: None,
         issue_at: None,
         today_at: None,
+        settings: Vec::new(),
+        setting_at: 0,
         show_closed: false,
         version: -1,
         preview: (0, String::new()),

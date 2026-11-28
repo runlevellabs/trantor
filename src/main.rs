@@ -6,6 +6,7 @@ mod git;
 mod hook;
 mod mux;
 mod project;
+mod settings;
 mod skill;
 mod store;
 mod task;
@@ -131,6 +132,14 @@ enum Cmd {
     Env {
         #[command(subcommand)]
         cmd: Option<EnvCmd>,
+    },
+    /// List the settings, print one (KEY) or change one (KEY VALUE)
+    Config {
+        /// Restore this setting to its default
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["key", "value"])]
+        unset: Option<String>,
+        key: Option<String>,
+        value: Option<String>,
     },
     /// Show every worker in every project, live
     Board,
@@ -258,12 +267,13 @@ enum DaemonCmd {
 #[derive(Args)]
 struct SpawnArgs {
     id: String,
-    /// claude (default), gpt or gemini
+    /// claude, gpt or gemini [default: setting worker.provider]
     #[arg(long)]
     provider: Option<String>,
-    /// Exact model ID; the default depends on the provider
+    /// Exact model ID [default: setting worker.model, else the provider's]
     #[arg(long)]
     model: Option<String>,
+    /// [default: setting worker.effort]
     #[arg(long)]
     effort: Option<String>,
     /// Task spec file (otherwise read from stdin)
@@ -533,6 +543,9 @@ fn run() -> Result<u8> {
                 Some(EnvCmd::Set { pairs }) => worker::env_set(store, &project, &pairs)?,
                 Some(EnvCmd::Unset { keys }) => worker::env_unset(store, &project, &keys)?,
             }
+        }
+        Cmd::Config { unset, key, value } => {
+            settings::config(store, key.as_deref(), value.as_deref(), unset.as_deref())?
         }
         Cmd::Board => board::run()?,
         Cmd::Up => worker::up()?,

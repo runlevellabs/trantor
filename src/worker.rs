@@ -14,6 +14,7 @@ use crate::daemon;
 use crate::git::git;
 use crate::mux::{self, PaneState, Spawn};
 use crate::project::Project;
+use crate::settings;
 use crate::store::{NewWorker, Scope, Store, Worker};
 use crate::util::{age, now, table, valid_id};
 
@@ -251,10 +252,19 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         Some(text) => text,
         None => read_spec(o.spec.as_deref())?,
     };
+    // The model and effort settings were chosen for the configured provider;
+    // a worker on another provider keeps that provider's own defaults.
+    let configured = settings::get(store, "worker.provider")?;
+    let custom = o.command.is_some();
+    let ours = !custom && o.provider.as_deref().is_none_or(|p| agent::canonical(p) == configured);
+    let setting = |key| if ours { store.setting(key) } else { Ok(None) };
+    let provider = o.provider.clone().or((!custom).then_some(configured.clone()));
+    let model = o.model.clone().or(setting("worker.model")?);
+    let effort = o.effort.clone().or(setting("worker.effort")?);
     let launch = agent::launch(&agent::Request {
-        provider: o.provider.as_deref(),
-        model: o.model.as_deref(),
-        effort: o.effort.as_deref(),
+        provider: provider.as_deref(),
+        model: model.as_deref(),
+        effort: effort.as_deref(),
         permission: o.permission.as_deref(),
         command: o.command.as_deref(),
         name: id,
@@ -518,12 +528,14 @@ pub fn up() -> Result<()> {
     let (backend, session) = mux::current()?;
     let here = mux::current_pane()?;
     let exe = env::current_exe()?.to_string_lossy().into_owned();
+    let mut vars = inherited_env();
+    vars.extend(env::var("COGITOR_OPENER").map(|o| ("COGITOR_OPENER".to_string(), o)));
     let pane = mux::get(backend)?.spawn(&Spawn {
         session: &session,
         label: "board",
         cwd: &env::current_dir()?,
         argv: &[exe, "board".into()],
-        env: &inherited_env(),
+        env: &vars,
         beside: Some(&here),
         keep_open: false,
     })?;

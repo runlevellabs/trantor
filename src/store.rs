@@ -107,6 +107,11 @@ ALTER TABLE workers ADD COLUMN pr_draft INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workers ADD COLUMN pr_head TEXT NOT NULL DEFAULT '';
 ALTER TABLE workers ADD COLUMN pr_checks TEXT NOT NULL DEFAULT '';
 ALTER TABLE workers ADD COLUMN pr_told INTEGER NOT NULL DEFAULT 0;
+", "
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
@@ -361,6 +366,31 @@ impl Store {
             "DELETE FROM project_env WHERE project_id = ?1 AND key = ?2",
             params![project_id, key],
         )? > 0)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(value) => self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = ?2",
+                params![key, value],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+        Ok(())
     }
 
     fn select_workers(&self, filter: &str, args: &[&dyn ToSql]) -> Result<Vec<Worker>> {
