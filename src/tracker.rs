@@ -32,6 +32,7 @@ pub struct Detail {
 #[derive(Clone, Copy)]
 pub enum Stage {
     Doing,
+    Review,
 }
 
 pub struct Account {
@@ -47,6 +48,7 @@ pub trait Tracker {
     fn get(&self, key: &str) -> Result<Detail>;
     // Returns the new status name, or None when the workflow has no such step.
     fn advance(&self, key: &str, to: Stage) -> Result<Option<String>>;
+    fn comment(&self, key: &str, text: &str) -> Result<()>;
 }
 
 #[derive(Debug)]
@@ -294,12 +296,18 @@ impl Tracker for Jira {
                 .iter()
                 .find(|t| name(t) == "in progress")
                 .or_else(|| steps.iter().find(|t| doing(t) && !name(t).contains("review"))),
+            Stage::Review => steps.iter().find(|t| name(t).contains("review")),
         };
         let Some(step) = step else {
             return Ok(None);
         };
         self.call("POST", &path, &[], Some(json!({ "transition": { "id": step["id"] } })))?;
         Ok(Some(step["to"]["name"].as_str().unwrap_or_default().to_string()))
+    }
+
+    fn comment(&self, key: &str, text: &str) -> Result<()> {
+        self.call("POST", &format!("issue/{key}/comment"), &[], Some(json!({ "body": text })))?;
+        Ok(())
     }
 }
 
@@ -337,6 +345,11 @@ impl IssueFile {
             .find(|v| v["key"] == key)
             .with_context(|| format!("no issue {key}"))
     }
+
+    fn save(&self, issues: &[Value]) -> Result<()> {
+        fs::write(&self.path, serde_json::to_string_pretty(issues)? + "\n")
+            .with_context(|| format!("could not write {}", self.path))
+    }
 }
 
 impl Tracker for IssueFile {
@@ -366,13 +379,27 @@ impl Tracker for IssueFile {
     fn advance(&self, key: &str, to: Stage) -> Result<Option<String>> {
         let mut issues = self.load()?;
         let v = IssueFile::find(&mut issues, key)?;
-        let (status, category) = match to {
-            Stage::Doing => ("In Progress", "doing"),
-        };
-        v["status"] = status.into();
-        v["category"] = category.into();
-        fs::write(&self.path, serde_json::to_string_pretty(&issues)? + "\n")
-            .with_context(|| format!("could not write {}", self.path))?;
-        Ok(Some(status.to_string()))
+        let status = match to {
+            Stage::Doing => "In Progress",
+            Stage::Review => match v["review"].as_str() {
+                Some(status) => status,
+                None => return Ok(None),
+            },
+        }
+        .to_string();
+        v["status"] = status.clone().into();
+        v["category"] = "doing".into();
+        self.save(&issues)?;
+        Ok(Some(status))
+    }
+
+    fn comment(&self, key: &str, text: &str) -> Result<()> {
+        let mut issues = self.load()?;
+        let v = IssueFile::find(&mut issues, key)?;
+        match v["comments"].as_array_mut() {
+            Some(comments) => comments.push(text.into()),
+            None => v["comments"] = json!([text]),
+        }
+        self.save(&issues)
     }
 }

@@ -1,12 +1,15 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 use crate::git::git;
 use crate::project::Project;
 use crate::store::{IssueRow, Link, Store, Worker};
 use crate::tracker::{self, Account, Detail, Rejected, Stage};
-use crate::util::{read_secret, table};
+use crate::util::{read_secret, run, table, which};
 use crate::worker::{self, SpawnOpts};
 
 pub const DEFAULT_FILTER: &str = "assignee in (currentUser(), EMPTY)";
@@ -273,6 +276,118 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
         }
     }
     store.put_issues(link.tracker_id, prefix, &[issue], false)?;
+    Ok(())
+}
+
+pub fn pulls(store: &Store) -> Result<()> {
+    if which("gh").is_none() {
+        return Ok(());
+    }
+    let mut on_github: HashMap<String, bool> = HashMap::new();
+    let mut failed = Vec::new();
+    for w in store.workers(None)? {
+        if w.branch.is_empty() || w.status == "closed" {
+            continue;
+        }
+        let hosted = *on_github.entry(w.root.clone()).or_insert_with(|| {
+            git(Path::new(&w.root), &["remote", "-v"]).is_ok_and(|r| r.contains("github"))
+        });
+        if !hosted {
+            continue;
+        }
+        if let Err(e) = pull(store, &w) {
+            failed.push(format!("{}/{}: {e:#}", w.project, w.name));
+        }
+    }
+    if !failed.is_empty() {
+        bail!("{}", failed.join("; "));
+    }
+    Ok(())
+}
+
+fn pull(store: &Store, w: &Worker) -> Result<()> {
+    let out = run(Command::new("gh").current_dir(&w.root).args([
+        "pr",
+        "list",
+        "--head",
+        &w.branch,
+        "--state",
+        "all",
+        "--json",
+        "number,url,state,isDraft,headRefOid,statusCheckRollup",
+    ]))?;
+    let prs: Vec<Value> = serde_json::from_str(&out).context("gh printed something other than a list")?;
+    let Some(pr) = prs.iter().find(|p| p["state"] == "OPEN").or(prs.first()) else {
+        return Ok(());
+    };
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let number = pr["number"].as_i64().unwrap_or(0);
+    let url = text(&pr["url"]);
+    let state = text(&pr["state"]).to_lowercase();
+    let draft = pr["isDraft"].as_bool().unwrap_or(false);
+    let head = text(&pr["headRefOid"]);
+    let checks = checks(&pr["statusCheckRollup"]).to_string();
+    if (number, &url, &state, draft, &head, &checks)
+        != (w.pr_number, &w.pr_url, &w.pr_state, w.pr_draft, &w.pr_head, &w.pr_checks)
+    {
+        store.update_screen(
+            w.id,
+            &[
+                ("pr_number", &number),
+                ("pr_url", &url),
+                ("pr_state", &state),
+                ("pr_draft", &draft),
+                ("pr_head", &head),
+                ("pr_checks", &checks),
+            ],
+        )?;
+    }
+    let ready = state == "open" && !draft && !w.task.is_empty();
+    if ready && w.pr_told != number && !store.pr_told(w.tracker_id, &w.task, number)? {
+        announce(store, w, number, &url)?;
+    }
+    Ok(())
+}
+
+fn checks(rollup: &Value) -> &'static str {
+    let mut seen = false;
+    let mut pending = false;
+    for c in rollup.as_array().into_iter().flatten() {
+        seen = true;
+        let outcome = [&c["conclusion"], &c["state"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        match outcome {
+            "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" => return "failing",
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            _ => pending = true,
+        }
+    }
+    match (seen, pending) {
+        (false, _) => "",
+        (true, true) => "pending",
+        (true, false) => "passing",
+    }
+}
+
+// Moving the ticket comes first: a failed comment retries the whole step, and
+// a second move to the same review status changes nothing.
+fn announce(store: &Store, w: &Worker, number: i64, url: &str) -> Result<()> {
+    let account = store
+        .trackers()?
+        .into_iter()
+        .find(|t| t.id == w.tracker_id)
+        .context("the worker's tracker is gone")?
+        .account;
+    let client = tracker::open(&account)?;
+    if let Some(status) = client.advance(&w.task, Stage::Review)? {
+        println!("{} moved to {status} for pull request #{number}", w.task);
+    }
+    client.comment(&w.task, &format!("Pull request #{number}: {url}"))?;
+    store.update_screen(w.id, &[("pr_told", &number)])?;
     Ok(())
 }
 

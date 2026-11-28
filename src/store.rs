@@ -99,12 +99,21 @@ CREATE TABLE project_env (
   value TEXT NOT NULL,
   PRIMARY KEY (project_id, key)
 );
+", "
+ALTER TABLE workers ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN pr_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN pr_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN pr_draft INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN pr_head TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN pr_checks TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN pr_told INTEGER NOT NULL DEFAULT 0;
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
     w.effort, w.cwd, w.branch, w.backend, w.session, w.window, w.pane, w.status, \
     w.report_status, w.round, w.quiet_secs, w.screen_hash, w.screen_since, w.quiet_reported, \
-    w.env, w.spawned_at, w.updated_at, w.activity, w.note, w.task, w.tracker_id";
+    w.env, w.spawned_at, w.updated_at, w.activity, w.note, w.task, w.tracker_id, \
+    w.pr_number, w.pr_url, w.pr_state, w.pr_draft, w.pr_head, w.pr_checks, w.pr_told";
 
 pub fn home() -> PathBuf {
     if let Some(dir) = env::var_os("COGITOR_HOME") {
@@ -154,9 +163,28 @@ pub struct Worker {
     pub note: String,
     pub task: String,
     pub tracker_id: i64,
+    pub pr_number: i64,
+    pub pr_url: String,
+    pub pr_state: String,
+    pub pr_draft: bool,
+    pub pr_head: String,
+    pub pr_checks: String,
+    pub pr_told: i64,
 }
 
 impl Worker {
+    pub fn pr(&self) -> String {
+        if self.pr_number == 0 {
+            return String::new();
+        }
+        let what = match self.pr_state.as_str() {
+            "open" if self.pr_draft => "draft",
+            "open" if !self.pr_checks.is_empty() => &self.pr_checks,
+            state => state,
+        };
+        format!("#{} {what}", self.pr_number)
+    }
+
     pub fn pane(&self) -> Pane {
         Pane {
             session: self.session.clone(),
@@ -412,8 +440,8 @@ impl Store {
         self.write(id, sets, now())
     }
 
-    // Screen bookkeeping must not move updated_at, which the board shows as
-    // the time a worker has spent in its current state.
+    // Screen and pull request bookkeeping must not move updated_at, which the
+    // board shows as the time a worker has spent in its current state.
     pub fn update_screen(&self, id: i64, sets: &[(&str, &dyn ToSql)]) -> Result<()> {
         self.write(id, sets, 0)
     }
@@ -431,6 +459,19 @@ impl Store {
         sql.push_str(&format!("WHERE id = ?{}", args.len()));
         self.conn.execute(&sql, &args[..])?;
         Ok(())
+    }
+
+    // Archived rows count too: a ticket started again reuses its branch and PR.
+    pub fn pr_told(&self, tracker_id: i64, task: &str, number: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM workers WHERE tracker_id = ?1 AND task = ?2 AND pr_told = ?3 LIMIT 1",
+                params![tracker_id, task, number],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn archive(&self, worker_id: i64) -> Result<()> {
@@ -705,5 +746,12 @@ fn worker_from(r: &Row) -> rusqlite::Result<Worker> {
         note: r.get(25)?,
         task: r.get(26)?,
         tracker_id: r.get(27)?,
+        pr_number: r.get(28)?,
+        pr_url: r.get(29)?,
+        pr_state: r.get(30)?,
+        pr_draft: r.get(31)?,
+        pr_head: r.get(32)?,
+        pr_checks: r.get(33)?,
+        pr_told: r.get(34)?,
     })
 }
