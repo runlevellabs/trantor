@@ -137,11 +137,16 @@ fn track() {
     let Ok(store) = Store::open() else {
         return;
     };
+    let every = env::var("COGITOR_TRACK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .map_or(TRACK_EVERY, Duration::from_secs);
     loop {
         if let Err(e) = task::sync(&store).and_then(|_| task::close_out(&store)) {
             eprintln!("{} tracker: {e:#}", now());
         }
-        sleep(TRACK_EVERY);
+        sleep(every);
     }
 }
 

@@ -142,10 +142,11 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TrackerCmd {
-    /// Add or update a tracker; the token is read from the keychain
+    /// Add or update a tracker; a jira token is read from the keychain
     Add {
-        /// jira
+        /// jira, or file for a JSON list of issues on disk
         kind: String,
+        /// The Jira site URL, or the path of the issues file
         #[arg(long, value_name = "URL")]
         site: String,
         /// The login the token belongs to
@@ -416,7 +417,10 @@ fn run() -> Result<u8> {
                 store,
                 tracker::Account {
                     secret: keychain.unwrap_or_else(|| format!("cogitor-{kind}")),
-                    site: site.trim_end_matches('/').to_string(),
+                    site: match kind.as_str() {
+                        "file" => std::path::absolute(&site)?.display().to_string(),
+                        _ => site.trim_end_matches('/').to_string(),
+                    },
                     kind,
                     account,
                 },
