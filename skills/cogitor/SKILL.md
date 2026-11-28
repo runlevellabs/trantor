@@ -40,6 +40,8 @@ supported terminal (run inside a Rex pane). If either is missing, say so and sto
 | `cogitor key ID KEY...` | Press keys in a worker's pane (`enter`, `esc`, `down`, `ctrl+c`) |
 | `cogitor status [--all] [--json]` | Workers and their state |
 | `cogitor issues [--all] [--json]`, `cogitor sync` | Cached tickets; refresh now |
+| `cogitor issue new KEY --title T [--body FILE] [--type Bug]` | File a ticket in linked project KEY; the description may come on stdin. Prints the key and URL |
+| `cogitor issue show KEY-12`, `cogitor issue comment KEY-12 "text"` | Read a ticket; comment on it (stdin works too) |
 | `cogitor close [--keep] ID...` | Close a worker; a clean worktree goes to Trash, a merged branch is deleted |
 | `cogitor clean [--dry-run]` | Sweep closed workers |
 | `-p DIR` before the verb | Act on another project |

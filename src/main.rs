@@ -18,7 +18,7 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use project::Project;
@@ -120,6 +120,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// File, read or comment on one ticket
+    Issue {
+        #[command(subcommand)]
+        cmd: IssueCmd,
+    },
     /// Start a worker on a ticket: worktree, branch, In Progress, spec from the ticket
     Start(StartArgs),
     /// List the variables every worker in this project gets; <root> is the project root
@@ -179,6 +184,27 @@ enum TrackerCmd {
         keychain: Option<String>,
     },
     Ls,
+}
+
+#[derive(Subcommand)]
+enum IssueCmd {
+    /// File a ticket in a linked project and print its key and URL
+    New {
+        /// Linked project key, such as KAN
+        key: String,
+        #[arg(long)]
+        title: String,
+        /// Description file (otherwise read from stdin)
+        #[arg(long, value_name = "FILE")]
+        body: Option<PathBuf>,
+        /// Issue type
+        #[arg(long = "type", value_name = "TYPE", default_value = "Task")]
+        kind: String,
+    },
+    /// Print a ticket's title, status, assignee, URL and description
+    Show { key: String },
+    /// Comment on a ticket (argument or stdin)
+    Comment { key: String, text: Vec<String> },
 }
 
 #[derive(Args)]
@@ -401,12 +427,7 @@ fn run() -> Result<u8> {
         }
         Cmd::Tell { id, message } => {
             let text = if message.is_empty() {
-                if std::io::stdin().is_terminal() {
-                    bail!("no message: pass it as an argument or on stdin");
-                }
-                let mut text = String::new();
-                std::io::stdin().read_to_string(&mut text)?;
-                text
+                piped("no message: pass it as an argument or on stdin")?
             } else {
                 message.join(" ")
             };
@@ -466,6 +487,30 @@ fn run() -> Result<u8> {
             let project = if all { None } else { ctx.known()? };
             task::issues(store, project.as_ref(), json)?;
         }
+        Cmd::Issue { cmd } => match cmd {
+            IssueCmd::New {
+                key,
+                title,
+                body,
+                kind,
+            } => {
+                let body = match body {
+                    Some(path) => std::fs::read_to_string(&path)
+                        .with_context(|| format!("could not read {}", path.display()))?,
+                    None => piped("no description: pass --body FILE or pipe it on stdin")?,
+                };
+                task::create(store, &key, &kind, &title, &body)?
+            }
+            IssueCmd::Show { key } => task::show(store, &key)?,
+            IssueCmd::Comment { key, text } => {
+                let text = if text.is_empty() {
+                    piped("no comment: pass it as an argument or on stdin")?
+                } else {
+                    text.join(" ")
+                };
+                task::comment(store, &key, &text)?
+            }
+        },
         Cmd::Start(a) => task::start(
             store,
             &a.key,
@@ -494,6 +539,15 @@ fn run() -> Result<u8> {
         Cmd::Daemon { .. } | Cmd::Hook | Cmd::Skill { .. } => unreachable!(),
     }
     Ok(0)
+}
+
+fn piped(missing: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        bail!("{missing}");
+    }
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn main() -> ExitCode {

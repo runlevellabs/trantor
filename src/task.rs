@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::git::git;
 use crate::project::Project;
 use crate::store::{IssueRow, Link, Store, Worker};
-use crate::tracker::{self, Account, Detail, Rejected, Stage};
+use crate::tracker::{self, Account, Detail, Rejected, Stage, Tracker};
 use crate::util::{read_secret, run, table, which};
 use crate::worker::{self, SpawnOpts};
 
@@ -208,14 +208,71 @@ pub struct StartOpts {
     pub keep_status: bool,
 }
 
-pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
-    let key = key.to_uppercase();
-    let prefix = key.split('-').next().unwrap_or_default();
-    let link = store
+fn link_for(store: &Store, prefix: &str) -> Result<Link> {
+    store
         .links()?
         .into_iter()
         .find(|l| l.key == prefix)
-        .with_context(|| format!("no project is linked to {prefix}; run: cogitor link {prefix}"))?;
+        .with_context(|| format!("no project is linked to {prefix}; run: cogitor link {prefix}"))
+}
+
+fn client(store: &Store, tracker_id: i64) -> Result<Box<dyn Tracker>> {
+    let account = store
+        .trackers()?
+        .into_iter()
+        .find(|t| t.id == tracker_id)
+        .context("the link's tracker is gone")?
+        .account;
+    tracker::open(&account)
+}
+
+fn ticket(store: &Store, key: &str) -> Result<(String, Box<dyn Tracker>)> {
+    let key = key.to_uppercase();
+    let prefix = key.split('-').next().unwrap_or_default();
+    let link = link_for(store, prefix)?;
+    Ok((key, client(store, link.tracker_id)?))
+}
+
+pub fn create(store: &Store, project_key: &str, kind: &str, title: &str, body: &str) -> Result<()> {
+    let project_key = project_key.to_uppercase();
+    let link = link_for(store, &project_key)?;
+    let issue = client(store, link.tracker_id)?.create(&project_key, kind, title, body.trim_end())?;
+    println!("{} {}", issue.key, issue.url);
+    store.put_issues(link.tracker_id, &project_key, &[issue], false)?;
+    Ok(())
+}
+
+pub fn show(store: &Store, key: &str) -> Result<()> {
+    let (key, client) = ticket(store, key)?;
+    let d = client.get(&key)?;
+    let i = &d.issue;
+    let assignee = if i.assignee.is_empty() { "-" } else { &i.assignee };
+    println!("{}: {}", i.key, i.title);
+    println!("Status:   {}", i.status);
+    println!("Assignee: {assignee}");
+    println!("URL:      {}", i.url);
+    println!();
+    match d.description.trim() {
+        "" => println!("(no description)"),
+        text => println!("{text}"),
+    }
+    Ok(())
+}
+
+pub fn comment(store: &Store, key: &str, text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        bail!("the comment is empty");
+    }
+    let (key, client) = ticket(store, key)?;
+    client.comment(&key, text.trim_end())?;
+    println!("commented on {key}");
+    Ok(())
+}
+
+pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
+    let key = key.to_uppercase();
+    let prefix = key.split('-').next().unwrap_or_default();
+    let link = link_for(store, prefix)?;
     let project = Project {
         id: link.project_id,
         root: PathBuf::from(&link.root),
@@ -232,13 +289,7 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
         store.archive(w.id)?;
     }
 
-    let account = store
-        .trackers()?
-        .into_iter()
-        .find(|t| t.id == link.tracker_id)
-        .context("the link's tracker is gone")?
-        .account;
-    let client = tracker::open(&account)?;
+    let client = client(store, link.tracker_id)?;
     let detail = client.get(&key)?;
     let branch = format!("cogitor/{key}");
     worker::spawn(

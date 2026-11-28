@@ -109,6 +109,9 @@ cogitor tracker add jira --site https://yourco.atlassian.net --account you@examp
 cogitor link KAN                # run in the repository KAN's tickets belong to
 cogitor issues                  # cached issues; the daemon refreshes them every minute
 cogitor start KAN-12            # worktree, branch cogitor/KAN-12, spec from the ticket, In Progress
+cogitor issue new KAN --title "Fix the login redirect" --body notes.md   # or pipe the description
+cogitor issue show KAN-12       # title, status, assignee, URL and description
+cogitor issue comment KAN-12 "Blocked on the API key"
 ```
 
 `cogitor start` on a ticket that already has a worker jumps to its tab. When a

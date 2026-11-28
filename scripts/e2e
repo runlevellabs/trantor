@@ -281,6 +281,36 @@ has "TK-1" "$out" "issues lists the ticket"
 has "First ticket" "$out" "issues shows the title"
 ok "link and issues"
 
+field() { jq -r --arg k "$1" --arg f "$2" '.[] | select(.key == $k) | .[$f]' "$ISSUES"; }
+out=$(printf 'Steps to reproduce.\n' | cog issue new tk --title "Filed from the terminal")
+has "TK-3 file://$ISSUES#TK-3" "$out" "issue new prints the key and URL"
+[ "$(field TK-3 description)" = "Steps to reproduce." ] || fail "issue new reads the description from stdin"
+has "Filed from the terminal" "$(cog issues | grep TK-3)" "issue new adds the ticket to the cache"
+printf 'From a file.' > "$T/body"
+has "TK-4" "$(cog issue new TK --title "Filed with a body" --body "$T/body" --type Bug)" "issue new numbers on"
+[ "$(field TK-4 description)" = "From a file." ] || fail "issue new reads --body"
+[ "$(field TK-4 kind)" = Bug ] || fail "issue new takes --type"
+rc cog issue new OT --title "Unlinked" --body /dev/null
+[ "$code" = 1 ] || fail "issue new refuses an unlinked key" "$out"
+has "no project is linked to OT" "$out" "issue new says the key is not linked"
+ok "issue new"
+
+out=$(cog issue show tk-1)
+has "TK-1: First ticket" "$out" "issue show prints the title"
+has "Status:   To Do" "$out" "issue show prints the status"
+has "Assignee: -" "$out" "issue show prints the assignee"
+has "URL:      file://$ISSUES#TK-1" "$out" "issue show prints the URL"
+has "Do the first thing." "$out" "issue show prints the description"
+rc cog issue show TK-99
+[ "$code" = 1 ] || fail "issue show refuses a missing ticket" "$out"
+ok "issue show"
+
+has "commented on TK-3" "$(cog issue comment TK-3 looks good)" "issue comment confirms"
+echo "from stdin" | cog issue comment TK-3 > /dev/null
+[ "$(jq -c '.[] | select(.key == "TK-3") | .comments' "$ISSUES")" = '["looks good","from stdin"]' ] \
+  || fail "issue comment writes both comments" "$(jq -c '.[] | select(.key == "TK-3") | .comments' "$ISSUES")"
+ok "issue comment"
+
 wstatus() { cog status --json | jq -r --arg n "$1" '.[] | select(.name == $n) | .status'; }
 fstatus() { jq -r --arg k "$1" '.[] | select(.key == $k) | .status' "$ISSUES"; }
 out=$(cog start TK-1 --command "$T/agent")

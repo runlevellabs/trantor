@@ -46,6 +46,7 @@ pub trait Tracker {
     fn whoami(&self) -> Result<String>;
     fn search(&self, project_key: &str, filter: &str) -> Result<Vec<Issue>>;
     fn get(&self, key: &str) -> Result<Detail>;
+    fn create(&self, project_key: &str, kind: &str, title: &str, body: &str) -> Result<Issue>;
     // Returns the new status name, or None when the workflow has no such step.
     fn advance(&self, key: &str, to: Stage) -> Result<Option<String>>;
     fn comment(&self, key: &str, text: &str) -> Result<()>;
@@ -285,6 +286,22 @@ impl Tracker for Jira {
         })
     }
 
+    fn create(&self, project_key: &str, kind: &str, title: &str, body: &str) -> Result<Issue> {
+        let mut fields = json!({
+            "project": { "key": project_key },
+            "issuetype": { "name": kind },
+            "summary": title,
+        });
+        if !body.trim().is_empty() {
+            fields["description"] = body.into();
+        }
+        let made = self.call("POST", "issue", &[], Some(json!({ "fields": fields })))?;
+        let key = made["key"]
+            .as_str()
+            .context("Jira created the issue but returned no key")?;
+        Ok(self.get(key)?.issue)
+    }
+
     fn advance(&self, key: &str, to: Stage) -> Result<Option<String>> {
         let path = format!("issue/{key}/transitions");
         let listed = self.call("GET", &path, &[], None)?;
@@ -374,6 +391,28 @@ impl Tracker for IssueFile {
             issue: self.issue(v),
             description: v["description"].as_str().unwrap_or_default().to_string(),
         })
+    }
+
+    fn create(&self, project_key: &str, kind: &str, title: &str, body: &str) -> Result<Issue> {
+        let mut issues = self.load()?;
+        let prefix = format!("{project_key}-");
+        let last = issues
+            .iter()
+            .filter_map(|v| v["key"].as_str()?.strip_prefix(&prefix)?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let v = json!({
+            "key": format!("{prefix}{}", last + 1),
+            "title": title,
+            "status": "To Do",
+            "category": "todo",
+            "kind": kind,
+            "description": body,
+        });
+        let issue = self.issue(&v);
+        issues.push(v);
+        self.save(&issues)?;
+        Ok(issue)
     }
 
     fn advance(&self, key: &str, to: Stage) -> Result<Option<String>> {
