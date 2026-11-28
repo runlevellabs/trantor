@@ -1,0 +1,436 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::agent;
+use crate::cleanup;
+use crate::daemon;
+use crate::git::git;
+use crate::mux::{self, PaneState, Spawn};
+use crate::project::Project;
+use crate::store::{NewWorker, Scope, Store, Worker};
+use crate::util::{age, now, table, valid_id};
+
+const PROTOCOL: &str = "
+---
+
+## Worker protocol
+
+You are worker `{id}`. An orchestrator agent assigned this task and will review
+your work. The human talks to the orchestrator, not to you.
+
+- Work only in `{cwd}` and only inside the scope the spec gives you.
+- Do not commit, push, open pull requests or message anyone unless the spec says so.
+- If you need a decision or cannot proceed, stop and report instead of guessing.
+- Nobody watches your pane: a confirmation prompt stops you until the
+  orchestrator notices. Do not raise one. Never run a command that discards
+  work (`git restore`, `git checkout --`, `git reset --hard`, `git clean`,
+  `git stash drop`, `rm`); undo your own edits by editing, and move files you
+  no longer need to the Trash.
+- If a tool call is denied, do not retry it or work around it. Take another
+  route, or report BLOCKED with the exact command.
+- End every turn by writing your report to `{report}`, replacing any earlier
+  report at that path. The orchestrator only learns you have stopped when
+  that file appears, so write it last, after all other work.
+{extra}
+Report format:
+
+```text
+STATUS: DONE | BLOCKED | QUESTION
+SUMMARY: <one or two sentences>
+
+## Changes
+<by file>
+
+## Evidence
+<each success criterion, the exact command you ran and its result>
+
+## Open items
+<deviations, risks, questions; \"none\" if none>
+```
+
+The first line must be the STATUS line. Keep the report short; no file or log dumps.
+";
+
+pub struct SpawnOpts {
+    pub id: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: Option<String>,
+    pub command: Option<String>,
+    pub spec: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+    pub worktree: bool,
+    pub env: Vec<String>,
+    pub session: Option<String>,
+    pub quiet: i64,
+}
+
+fn read_spec(file: Option<&Path>) -> Result<String> {
+    let text = match file {
+        Some(path) => fs::read_to_string(path)
+            .with_context(|| format!("no such spec file: {}", path.display()))?,
+        None => {
+            if std::io::stdin().is_terminal() {
+                bail!("no spec: pass --spec FILE or pipe the spec on stdin");
+            }
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            text
+        }
+    };
+    if text.trim().is_empty() {
+        bail!("the spec is empty");
+    }
+    Ok(text)
+}
+
+fn extra_protocol() -> String {
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".config"));
+    match fs::read_to_string(dir.join("cogitor/protocol.md")) {
+        Ok(text) if !text.trim().is_empty() => format!("{}\n", text.trim_end()),
+        _ => String::new(),
+    }
+}
+
+pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
+    let id = o.id.as_str();
+    if !valid_id(id) {
+        bail!("worker ID must be lowercase letters, digits and hyphens, at most 40 characters");
+    }
+    let mut user_env = Vec::new();
+    for pair in &o.env {
+        let (key, value) = pair
+            .split_once('=')
+            .filter(|(k, _)| {
+                !k.is_empty()
+                    && !k.starts_with(|c: char| c.is_ascii_digit())
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .with_context(|| format!("--env needs KEY=VALUE, got: {pair}"))?;
+        user_env.push((key.to_string(), value.to_string()));
+    }
+    let (backend_name, session) = match o.session {
+        Some(session) => ("rex", session),
+        None => mux::current()?,
+    };
+    if let Some(w) = store.worker(project.id, id)? {
+        bail!(
+            "worker {id} already exists (status: {}); pick a new ID or use: cogitor tell {id}",
+            w.status
+        );
+    }
+
+    let wdir = project.worker_dir(id);
+    let cwd = if o.worktree {
+        project.worktree_dir(id)
+    } else {
+        let dir = o.cwd.clone().unwrap_or_else(|| project.root.clone());
+        dir.canonicalize()
+            .ok()
+            .filter(|d| d.is_dir())
+            .with_context(|| format!("no such directory: {}", dir.display()))?
+    };
+    let spec_text = read_spec(o.spec.as_deref())?;
+    let launch = agent::launch(&agent::Request {
+        provider: o.provider.as_deref(),
+        model: o.model.as_deref(),
+        effort: o.effort.as_deref(),
+        permission: o.permission.as_deref(),
+        command: o.command.as_deref(),
+        name: id,
+        cwd: &cwd,
+        worker_dir: &wdir,
+        worktree: o.worktree,
+    })?;
+
+    let mut branch = String::new();
+    if o.worktree {
+        branch = format!("cogitor/{id}");
+        fs::create_dir_all(project.dir().join("worktrees"))?;
+        git(
+            &project.root,
+            &["worktree", "add", "-b", &branch, &cwd.to_string_lossy()],
+        )
+        .with_context(|| format!("could not create the worktree for {id}"))?;
+    }
+
+    fs::create_dir_all(&wdir)?;
+    let report = wdir.join("report.md");
+    let spec = wdir.join("spec.md");
+    if report.exists() {
+        fs::rename(&report, wdir.join("report.stale.md"))?;
+    }
+    let protocol = PROTOCOL
+        .replace("{id}", id)
+        .replace("{cwd}", &cwd.to_string_lossy())
+        .replace("{report}", &report.to_string_lossy())
+        .replace("{extra}", &extra_protocol());
+    fs::write(&spec, format!("{}\n{protocol}", spec_text.trim_end()))?;
+
+    let mut env = user_env.clone();
+    env.push(("COGITOR_WORKER".into(), id.to_string()));
+    env.push(("COGITOR_SPEC".into(), spec.to_string_lossy().into_owned()));
+    env.push(("COGITOR_REPORT".into(), report.to_string_lossy().into_owned()));
+
+    let backend = mux::get(backend_name)?;
+    let pane = backend.spawn(&Spawn {
+        session: &session,
+        label: id,
+        cwd: &cwd,
+        argv: &launch.argv,
+        env: &env,
+    })?;
+
+    let env_json = serde_json::to_string(&user_env.iter().cloned().collect::<BTreeMap<_, _>>())?;
+    let row = store.insert_worker(&NewWorker {
+        project_id: project.id,
+        name: id,
+        provider: launch.provider,
+        model: &launch.model,
+        effort: &launch.effort,
+        cwd: &cwd.to_string_lossy(),
+        branch: &branch,
+        backend: backend_name,
+        pane: &pane,
+        quiet_secs: o.quiet,
+        env: &env_json,
+    })?;
+    store.event(row, "spawned", "")?;
+
+    println!(
+        "spawned {id}: {}/{} effort={}",
+        launch.provider, launch.model, launch.effort
+    );
+    println!("  pane:   {}", pane.pane);
+    println!("  cwd:    {}", cwd.display());
+    if !o.env.is_empty() {
+        println!("  env:    {}", o.env.join(" "));
+    }
+    println!("  spec:   {}", spec.display());
+    println!("  report: {}", report.display());
+    Ok(())
+}
+
+pub fn tell(store: &Store, w: &Worker, text: &str) -> Result<()> {
+    if matches!(w.status.as_str(), "closed" | "dead") {
+        bail!("worker {} is {}; spawn a new worker", w.name, w.status);
+    }
+    if text.trim().is_empty() {
+        bail!("the message is empty");
+    }
+    let backend = mux::get(&w.backend)?;
+    let pane = w.pane();
+    if backend.state(&pane) != PaneState::Live {
+        store.update(w.id, &[("status", &"dead")])?;
+        bail!("worker {} is no longer running", w.name);
+    }
+
+    let dir = Project::of(w).worker_dir(&w.name);
+    let report = dir.join("report.md");
+    if report.exists() {
+        fs::rename(&report, dir.join(format!("report.{}.md", w.round)))?;
+    }
+    let round = w.round + 1;
+    fs::create_dir_all(dir.join("notes"))?;
+    let note = dir.join("notes").join(format!("{round}.md"));
+    fs::write(&note, format!("{}\n", text.trim_end()))?;
+    store.settle(w.id)?;
+    store.update(
+        w.id,
+        &[
+            ("round", &round),
+            ("status", &"working"),
+            ("report_status", &""),
+            ("screen_hash", &""),
+            ("screen_since", &now()),
+            ("quiet_reported", &false),
+        ],
+    )?;
+    store.event(w.id, "told", &note.to_string_lossy())?;
+
+    backend.send_text(
+        &pane,
+        &format!(
+            "Orchestrator follow-up {round}: read {} and act on it. When you stop, write a \
+             fresh report to {} as the worker protocol says.",
+            note.display(),
+            report.display()
+        ),
+    )?;
+    sleep(Duration::from_millis(400));
+    backend.send_key(&pane, "enter")?;
+    println!(
+        "sent follow-up {round} to {} ({})",
+        w.name,
+        note.display()
+    );
+    Ok(())
+}
+
+pub fn peek(w: &Worker, lines: usize) -> Result<()> {
+    let screen = mux::get(&w.backend)?.capture(&w.pane())?;
+    let all: Vec<&str> = screen.lines().collect();
+    for line in &all[all.len().saturating_sub(lines)..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+pub fn key(store: &Store, w: &Worker, keys: &[String]) -> Result<()> {
+    let backend = mux::get(&w.backend)?;
+    for k in keys {
+        backend.send_key(&w.pane(), k)?;
+    }
+    store.update(
+        w.id,
+        &[
+            ("screen_hash", &""),
+            ("screen_since", &now()),
+            ("quiet_reported", &false),
+        ],
+    )
+}
+
+pub fn focus(w: &Worker) -> Result<()> {
+    mux::get(&w.backend)?.focus(&w.pane())
+}
+
+pub fn status(store: &Store, project: Option<&Project>, json: bool) -> Result<()> {
+    let workers = store.workers(project.map(|p| p.id))?;
+    let pane_state = |w: &Worker| match w.status.as_str() {
+        "closed" => "-",
+        _ => mux::get(&w.backend)
+            .map(|b| b.state(&w.pane()).as_str())
+            .unwrap_or("?"),
+    };
+    if json {
+        let mut out = Vec::new();
+        for w in &workers {
+            let mut v = serde_json::to_value(w)?;
+            v["state"] = w.state().into();
+            v["pane_state"] = pane_state(w).into();
+            out.push(v);
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if workers.is_empty() {
+        println!("no workers yet");
+        return Ok(());
+    }
+    let mut head = vec!["ID", "PROVIDER", "MODEL", "EFFORT", "STATE", "ROUND", "PANE", "AGE", "CWD"];
+    if project.is_none() {
+        head.insert(0, "PROJECT");
+    }
+    let mut rows = vec![head.into_iter().map(String::from).collect::<Vec<_>>()];
+    for w in &workers {
+        let mut row = vec![
+            w.name.clone(),
+            w.provider.clone(),
+            w.model.clone(),
+            w.effort.clone(),
+            w.state(),
+            w.round.to_string(),
+            pane_state(w).to_string(),
+            age(now() - w.spawned_at),
+            w.cwd.clone(),
+        ];
+        if project.is_none() {
+            row.insert(0, w.project.clone());
+        }
+        rows.push(row);
+    }
+    table(&rows);
+    if let Some(hint) = cleanup::hint(&workers) {
+        println!("{hint}");
+    }
+    Ok(())
+}
+
+pub fn init(store: &Store, project: &Project) -> Result<()> {
+    if let Ok((backend, session)) = mux::current() {
+        let last = &project.session;
+        if !last.is_empty() && *last != session && mux::get(backend)?.session_alive(last) {
+            println!("WARNING: this state was last used from another live session ({last}).");
+            println!("         Another orchestrator may own these workers. Check before acting.");
+        }
+        store.set_project_session(project.id, &session)?;
+    }
+    println!("state:   {}", project.dir().display());
+    println!("ledger:  {}", project.ledger().display());
+    println!("project: {}", project.root.display());
+    println!();
+    status(store, Some(project), false)
+}
+
+pub fn wait(store: &Store, scope: &Scope, limit: i64, many_projects: bool) -> Result<u8> {
+    let start = Instant::now();
+    let mut polls: u64 = 0;
+    loop {
+        // Read who is working before taking events: a worker that reports
+        // between the two reads still counts as working this round, and its
+        // event is picked up on the next one.
+        let working: Vec<Worker> = store
+            .workers(scope.project_id)?
+            .into_iter()
+            .filter(|w| w.status == "working" && scope.covers(w))
+            .collect();
+        let wakes = store.take_wakes(scope)?;
+        if !wakes.is_empty() {
+            for wake in wakes {
+                if many_projects {
+                    println!("{}/{} {}", wake.project, wake.worker, wake.detail);
+                } else {
+                    println!("{} {}", wake.worker, wake.detail);
+                }
+            }
+            return Ok(0);
+        }
+        if working.is_empty() {
+            println!("no working workers");
+            return Ok(3);
+        }
+        if start.elapsed().as_secs() as i64 >= limit {
+            println!("timeout after {}; still working:", age(limit));
+            for w in working {
+                println!("  {}", w.name);
+            }
+            return Ok(2);
+        }
+        if polls % 20 == 0 {
+            daemon::ensure()?;
+        }
+        polls += 1;
+        sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn close(store: &Store, workers: &[Worker], keep: bool) -> Result<()> {
+    let mut failed = false;
+    for w in workers {
+        if let Ok(backend) = mux::get(&w.backend) {
+            let _ = backend.close(&w.pane());
+        }
+        store.update(w.id, &[("status", &"closed")])?;
+        store.event(w.id, "closed", "")?;
+        store.settle(w.id)?;
+        println!("closed {}", w.name);
+        if !keep {
+            failed |= cleanup::after_close(&Project::of(w), w);
+        }
+    }
+    if failed {
+        bail!("some cleanup failed; the items above marked kept are still on disk");
+    }
+    Ok(())
+}

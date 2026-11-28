@@ -1,0 +1,115 @@
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn parse_duration(s: &str) -> Result<i64> {
+    let (digits, unit) = match s.as_bytes().last() {
+        Some(b'h') => (&s[..s.len() - 1], 3600),
+        Some(b'm') => (&s[..s.len() - 1], 60),
+        Some(b's') => (&s[..s.len() - 1], 1),
+        _ => (s, 1),
+    };
+    let n: i64 = digits
+        .parse()
+        .map_err(|_| anyhow!("bad duration: {s} (use seconds, Nm or Nh)"))?;
+    Ok(n * unit)
+}
+
+pub fn age(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
+
+pub fn mtime(path: &Path) -> Option<i64> {
+    let modified = path.metadata().ok()?.modified().ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
+pub fn newest_mtime(dir: &Path) -> i64 {
+    let mut newest = 0;
+    let Ok(entries) = dir.read_dir() else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let m = if path.is_dir() && !path.is_symlink() {
+            newest_mtime(&path)
+        } else {
+            mtime(&path).unwrap_or(0)
+        };
+        newest = newest.max(m);
+    }
+    newest
+}
+
+pub fn which(cmd: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths)
+        .map(|dir| dir.join(cmd))
+        .find(|p| p.is_file())
+}
+
+pub fn need(cmd: &str) -> Result<()> {
+    if which(cmd).is_none() {
+        bail!("missing required command: {cmd}");
+    }
+    Ok(())
+}
+
+pub fn valid_id(s: &str) -> bool {
+    let mut chars = s.chars();
+    let head = chars.next();
+    s.len() <= 40
+        && head.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+pub fn run(cmd: &mut Command) -> Result<String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let out = cmd
+        .output()
+        .with_context(|| format!("could not run {program}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("{program}: {}", err.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn table(rows: &[Vec<String>]) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..cols)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|s| s.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for row in rows {
+        let mut line = String::new();
+        for (c, cell) in row.iter().enumerate() {
+            if c + 1 == row.len() {
+                line.push_str(cell);
+            } else {
+                line.push_str(&format!("{cell:<width$}  ", width = widths[c]));
+            }
+        }
+        println!("{}", line.trim_end());
+    }
+}

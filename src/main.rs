@@ -1,0 +1,306 @@
+mod agent;
+mod cleanup;
+mod daemon;
+mod git;
+mod mux;
+mod project;
+mod store;
+mod util;
+mod worker;
+
+use std::env;
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Result, bail};
+use clap::{Args, Parser, Subcommand};
+
+use project::Project;
+use store::{Scope, Store, Worker};
+
+#[derive(Parser)]
+#[command(
+    name = "cogitor",
+    version,
+    about = "A command center for coding agents in the terminal"
+)]
+struct Cli {
+    /// Act on the project at DIR instead of the current directory
+    #[arg(short, long, global = true, value_name = "DIR")]
+    project: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create or reopen this project's state and list its workers
+    Init,
+    /// Start a worker in a new tab; the spec comes from --spec or stdin
+    Spawn(SpawnArgs),
+    /// Block until a worker reports, dies or goes quiet.
+    /// Exit 0 = something to handle, 2 = timeout, 3 = nobody working
+    Wait {
+        /// Give up after this long (seconds, Nm or Nh)
+        #[arg(long = "for", value_name = "D", default_value = "30m")]
+        limit: String,
+        /// Watch every project, not only this one
+        #[arg(long)]
+        all: bool,
+        ids: Vec<String>,
+    },
+    /// Send follow-up instructions to a worker (argument or stdin)
+    Tell { id: String, message: Vec<String> },
+    /// Print the tail of a worker's screen
+    Peek {
+        id: String,
+        #[arg(default_value_t = 40)]
+        lines: usize,
+    },
+    /// Press keys in a worker's pane (enter, esc, ctrl+c, ...)
+    Key {
+        id: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Jump to a worker's tab
+    Focus { id: String },
+    /// List workers and their state
+    Status {
+        /// Every project, not only this one
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close workers and clean up: a clean worktree goes to Trash, a merged branch is deleted
+    Close {
+        /// Skip the cleanup
+        #[arg(long)]
+        keep: bool,
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Clean up every closed worker and move old worker state to Trash
+    Clean {
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+        #[arg(long, value_name = "N", default_value_t = 7)]
+        state_days: i64,
+    },
+    /// Print the project's state directory
+    Dir,
+    /// Manage the background daemon
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Run in the foreground
+    Run,
+    Status,
+    Stop,
+}
+
+#[derive(Args)]
+struct SpawnArgs {
+    id: String,
+    /// claude (default), gpt or gemini
+    #[arg(long)]
+    provider: Option<String>,
+    /// Exact model ID; the default depends on the provider
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    /// Task spec file (otherwise read from stdin)
+    #[arg(long, value_name = "FILE")]
+    spec: Option<PathBuf>,
+    /// Working directory (default: the project root)
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<PathBuf>,
+    /// Give the worker its own git worktree on branch cogitor/ID
+    #[arg(long)]
+    worktree: bool,
+    /// Permission mode passed to the agent CLI
+    #[arg(long, value_name = "MODE")]
+    permission: Option<String>,
+    /// Set a variable in the worker's environment (repeatable)
+    #[arg(long, value_name = "KEY=VALUE")]
+    env: Vec<String>,
+    /// Run this shell command as the worker instead of a known agent CLI
+    #[arg(long, value_name = "CMD")]
+    command: Option<String>,
+    /// Terminal session to open the tab in (default: the current one)
+    #[arg(long)]
+    session: Option<String>,
+    /// Report the worker quiet after its screen is unchanged this long
+    #[arg(long, value_name = "D", default_value = "4m")]
+    quiet: String,
+}
+
+struct Ctx {
+    store: Store,
+    cwd: PathBuf,
+}
+
+impl Ctx {
+    fn project(&self) -> Result<Project> {
+        project::open(&self.store, &self.cwd)
+    }
+
+    fn known(&self) -> Result<Option<Project>> {
+        project::known(&self.store, &self.cwd)
+    }
+
+    fn worker(&self, name: &str) -> Result<Worker> {
+        if let Some(p) = self.known()?
+            && let Some(w) = self.store.worker(p.id, name)?
+        {
+            return Ok(w);
+        }
+        let mut found = self.store.workers_named(name)?;
+        match found.len() {
+            0 => bail!("no such worker: {name} (see: cogitor status --all)"),
+            1 => Ok(found.remove(0)),
+            _ => bail!(
+                "worker {name} exists in several projects ({}); pass --project DIR",
+                found
+                    .iter()
+                    .map(|w| w.project.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+fn run() -> Result<u8> {
+    let cli = Cli::parse();
+    match &cli.cmd {
+        Cmd::Daemon { cmd } => {
+            match cmd {
+                DaemonCmd::Run => daemon::run()?,
+                DaemonCmd::Status => daemon::status(),
+                DaemonCmd::Stop => daemon::stop()?,
+            }
+            return Ok(0);
+        }
+        _ => daemon::ensure()?,
+    }
+
+    let ctx = Ctx {
+        store: Store::open()?,
+        cwd: match cli.project {
+            Some(dir) => dir,
+            None => env::current_dir()?,
+        },
+    };
+    let store = &ctx.store;
+
+    match cli.cmd {
+        Cmd::Init => worker::init(store, &ctx.project()?)?,
+        Cmd::Spawn(a) => worker::spawn(
+            store,
+            &ctx.project()?,
+            worker::SpawnOpts {
+                quiet: util::parse_duration(&a.quiet)?,
+                id: a.id,
+                provider: a.provider,
+                model: a.model,
+                effort: a.effort,
+                permission: a.permission,
+                command: a.command,
+                spec: a.spec,
+                cwd: a.cwd,
+                worktree: a.worktree,
+                env: a.env,
+                session: a.session,
+            },
+        )?,
+        Cmd::Wait { limit, all, ids } => {
+            let limit = util::parse_duration(&limit)?;
+            let project_id = if all {
+                None
+            } else if ids.is_empty() {
+                match ctx.known()? {
+                    Some(p) => Some(p.id),
+                    None => {
+                        println!("no working workers");
+                        return Ok(3);
+                    }
+                }
+            } else {
+                let mut owner = None;
+                for id in &ids {
+                    let w = ctx.worker(id)?;
+                    if owner.is_some_and(|o| o != w.project_id) {
+                        bail!("those workers belong to different projects; use --all");
+                    }
+                    owner = Some(w.project_id);
+                }
+                owner
+            };
+            let scope = Scope {
+                project_id,
+                names: ids,
+            };
+            return worker::wait(store, &scope, limit, all);
+        }
+        Cmd::Tell { id, message } => {
+            let text = if message.is_empty() {
+                if std::io::stdin().is_terminal() {
+                    bail!("no message: pass it as an argument or on stdin");
+                }
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text)?;
+                text
+            } else {
+                message.join(" ")
+            };
+            worker::tell(store, &ctx.worker(&id)?, &text)?;
+        }
+        Cmd::Peek { id, lines } => worker::peek(&ctx.worker(&id)?, lines)?,
+        Cmd::Key { id, keys } => worker::key(store, &ctx.worker(&id)?, &keys)?,
+        Cmd::Focus { id } => worker::focus(&ctx.worker(&id)?)?,
+        Cmd::Status { all, json } => {
+            if all {
+                worker::status(store, None, json)?;
+            } else {
+                match ctx.known()? {
+                    Some(p) => worker::status(store, Some(&p), json)?,
+                    None if json => println!("[]"),
+                    None => println!("no workers yet"),
+                }
+            }
+        }
+        Cmd::Close { keep, ids } => {
+            let workers = ids
+                .iter()
+                .map(|id| ctx.worker(id))
+                .collect::<Result<Vec<_>>>()?;
+            worker::close(store, &workers, keep)?;
+        }
+        Cmd::Clean {
+            dry_run,
+            state_days,
+        } => cleanup::clean(store, &ctx.project()?, dry_run, state_days)?,
+        Cmd::Dir => println!("{}", ctx.project()?.dir().display()),
+        Cmd::Daemon { .. } => unreachable!(),
+    }
+    Ok(0)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("cogitor: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}

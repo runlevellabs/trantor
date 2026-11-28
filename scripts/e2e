@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Live end-to-end run. Drives real tabs in the current Rex session with stub
+# agents, in a throwaway repository and state directory. Needs rex, git and jq.
+set -euo pipefail
+
+[ -n "${REX_SESSION:-}" ] || { echo "e2e: run this inside a Rex pane" >&2; exit 1; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${COGITOR_BIN:-$here/target/debug/cogitor}
+[ -x "$BIN" ] || { echo "e2e: build first: cargo build" >&2; exit 1; }
+
+T=$(mktemp -d)
+export COGITOR_HOME="$T/home"
+export TRASH_DIR="$T/trash"
+export COGITOR_TRASH="$T/to-trash"
+export XDG_CONFIG_HOME="$T/config"
+mkdir -p "$TRASH_DIR"
+cat > "$COGITOR_TRASH" <<'EOF'
+#!/bin/sh
+mv "$1" "$TRASH_DIR/$(basename "$1").$$"
+EOF
+chmod +x "$COGITOR_TRASH"
+
+# A stub agent: reports once, then reports again for every line it is told.
+cat > "$T/agent" <<'EOF'
+#!/bin/sh
+[ -n "${AGENT_WORK:-}" ] && sh -c "$AGENT_WORK"
+printf 'STATUS: %s\nSUMMARY: first turn\n' "${AGENT_STATUS:-DONE}" > "$COGITOR_REPORT"
+while read -r line; do
+  printf 'STATUS: DONE\nSUMMARY: told: %s\n' "$line" > "$COGITOR_REPORT"
+done
+EOF
+chmod +x "$T/agent"
+
+REPO="$T/repo"
+git init -q -b main "$REPO"
+cd "$REPO"
+git commit -q --allow-empty -m init
+REPO=$(pwd -P)
+
+pass=0
+ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1" >&2; [ $# -gt 1 ] && printf '%s\n' "$2" >&2; exit 1; }
+has() { case "$2" in *"$1"*) ;; *) fail "$3" "wanted: $1
+got: $2" ;; esac; }
+cog() { "$BIN" "$@"; }
+rc() { set +e; "$@" > "$T/out" 2>&1; code=$?; set -e; out=$(cat "$T/out"); }
+
+finish() {
+  for id in $(cog status --all --json 2>/dev/null | jq -r '.[] | select(.status != "closed") | .name'); do
+    cog close --keep "$id" > /dev/null 2>&1 || true
+  done
+  cog daemon stop > /dev/null 2>&1 || true
+  echo "state kept for inspection: $T"
+}
+trap finish EXIT
+
+# init
+out=$(cog init)
+has "no workers yet" "$out" "init lists no workers"
+[ -f .cogitor/ledger.md ] || fail "init writes the ledger"
+[ -z "$(git status --porcelain)" ] || fail "state directory ignores itself"
+ok "init"
+
+# spawn, report, wait
+echo "TASK: say done" | cog spawn alpha --command "$T/agent" > /dev/null
+rc cog wait --for 30s
+[ "$code" = 0 ] || fail "wait returns 0 on a report" "$out"
+has "alpha DONE $REPO/.cogitor/workers/alpha/report.md" "$out" "wait prints the report event"
+has "Worker protocol" "$(cat .cogitor/workers/alpha/spec.md)" "spec carries the protocol"
+ok "spawn and report"
+
+rc cog wait --for 5s
+[ "$code" = 3 ] || fail "wait returns 3 when nobody is working" "$out"
+ok "event delivered once"
+
+# follow-up round on the same worker
+cog tell alpha "second round" > /dev/null
+rc cog wait --for 30s alpha
+[ "$code" = 0 ] || fail "wait returns 0 after a follow-up" "$out"
+has "alpha DONE" "$out" "follow-up reports"
+has "Orchestrator follow-up 2" "$(cat .cogitor/workers/alpha/report.md)" "worker received the follow-up"
+[ -f .cogitor/workers/alpha/report.1.md ] || fail "first report archived"
+has "second round" "$(cat .cogitor/workers/alpha/notes/2.md)" "note written"
+ok "tell"
+
+# peek, status
+has "alpha" "$(cog status)" "status lists the worker"
+[ "$(cog status --json | jq -r '.[0].state')" = done ] || fail "status --json state"
+[ "$(cog status --json | jq -r '.[0].pane_state')" = live ] || fail "status --json pane state"
+cog peek alpha 5 > /dev/null || fail "peek"
+ok "status and peek"
+
+# statuses other than DONE
+echo "TASK: ask" | cog spawn asker --command "$T/agent" --env AGENT_STATUS=QUESTION > /dev/null
+rc cog wait --for 30s
+has "asker QUESTION" "$out" "QUESTION status passes through"
+ok "question"
+
+# worktree worker with a commit: worktree trashed at close, branch kept until merged
+echo "TASK: commit" | cog spawn beta --worktree --command "$T/agent" \
+  --env "AGENT_WORK=echo hi > f.txt && git add f.txt && git commit -q -m beta" > /dev/null
+rc cog wait --for 30s beta
+has "beta DONE" "$out" "worktree worker reports"
+[ "$(git -C .cogitor/worktrees/beta branch --show-current)" = cogitor/beta ] || fail "worktree on its branch"
+out=$(cog close beta)
+has "worktree moved to Trash" "$out" "clean worktree trashed"
+has "branch cogitor/beta kept (unmerged: 1 commit(s) not on main)" "$out" "unmerged branch kept"
+[ ! -e .cogitor/worktrees/beta ] || fail "worktree gone from disk"
+git merge -q cogitor/beta
+out=$(cog clean --dry-run)
+has "would delete" "$out" "dry run plans the branch delete"
+git show-ref -q --verify refs/heads/cogitor/beta || fail "dry run changes nothing"
+out=$(cog clean)
+has "deleted" "$out" "clean deletes the merged branch"
+git show-ref -q --verify refs/heads/cogitor/beta && fail "merged branch still there"
+ok "worktree cleanup"
+
+# dirty worktree survives close
+echo "TASK: leave a mess" | cog spawn gamma --worktree --command "$T/agent" \
+  --env "AGENT_WORK=echo wip > wip.txt" > /dev/null
+rc cog wait --for 30s gamma
+out=$(cog close gamma)
+has "worktree kept" "$out" "dirty worktree kept"
+has "uncommitted changes in 1 path(s)" "$out" "close says why"
+[ -f .cogitor/worktrees/gamma/wip.txt ] || fail "uncommitted work still on disk"
+has "run: cogitor clean" "$(cog status)" "status hints at cleanup"
+ok "dirty worktree kept"
+
+# dead worker
+echo "TASK: die" | cog spawn delta --command "exit 3" > /dev/null
+rc cog wait --for 60s delta
+[ "$code" = 0 ] || fail "wait returns 0 on a dead worker" "$out"
+has "delta DEAD" "$out" "dead worker detected"
+rc cog tell delta "hello"
+[ "$code" = 1 ] || fail "tell refuses a dead worker"
+ok "dead"
+
+# quiet worker
+echo "TASK: stall" | cog spawn echo1 --quiet 6s --command "sleep 600" > /dev/null
+rc cog wait --for 60s echo1
+[ "$code" = 0 ] || fail "wait returns 0 on a quiet worker" "$out"
+has "echo1 QUIET" "$out" "quiet worker detected"
+[ "$(cog status --json | jq -r '.[] | select(.name == "echo1") | .state')" = quiet ] || fail "quiet state"
+ok "quiet"
+
+# timeout
+rc cog wait --for 2s echo1
+[ "$code" = 2 ] || fail "wait returns 2 on timeout" "$out"
+ok "timeout"
+
+# resolving a worker from another directory, and across projects
+out=$(cd "$T" && cog status --all)
+has "PROJECT" "$out" "status --all from elsewhere"
+(cd "$T" && cog peek echo1 3 > /dev/null) || fail "worker resolves from outside its project"
+ok "cross-project lookup"
+
+# close everything; no tab may outlive its worker
+cog close alpha asker delta echo1 > /dev/null
+left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|beta|gamma|delta|echo1)$' || true)
+[ "$left" = 0 ] || fail "tabs left open: $left"
+rc cog spawn alpha --command "$T/agent" --spec /dev/null
+[ "$code" = 1 ] || fail "spawn refuses an existing ID"
+ok "close"
+
+echo
+echo "e2e passed: $pass checks"
