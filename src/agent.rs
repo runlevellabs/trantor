@@ -57,7 +57,9 @@ pub fn launch(r: &Request) -> Result<Launch> {
     let spec = r.worker_dir.join("spec.md");
     let prompt = format!(
         "You are worker {} for an orchestrator agent. Read {} in full and carry it out. \
-         It ends with the reporting protocol you must follow.",
+         It ends with the reporting protocol you must follow. This pane sits in a terminal \
+         session that belongs to the user: do not rename the session, its tabs or its panes, \
+         whatever your start-up instructions suggest.",
         r.name,
         spec.display()
     );
