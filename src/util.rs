@@ -35,6 +35,28 @@ pub fn age(secs: i64) -> String {
     }
 }
 
+pub fn local_day(t: i64) -> (i64, String) {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = t as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let day = format!(
+        "{} {} {} {}",
+        DAYS[tm.tm_wday.rem_euclid(7) as usize],
+        tm.tm_mday,
+        MONTHS[tm.tm_mon.rem_euclid(12) as usize],
+        1900 + tm.tm_year
+    );
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    (unsafe { libc::mktime(&mut tm) } as i64, day)
+}
+
 pub fn mtime(path: &Path) -> Option<i64> {
     let modified = path.metadata().ok()?.modified().ok()?;
     Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::process::Command;
@@ -18,11 +19,24 @@ use crate::daemon;
 use crate::mux;
 use crate::store::{IssueRow, Store, Worker};
 use crate::task::worker_for;
-use crate::util::{age, now, which};
+use crate::util::{age, local_day, now, which};
 use crate::worker::report_path;
 
 const WORKER_GROUPS: [&str; 4] = ["Needs you", "Working", "Done", "Closed"];
 const ISSUE_GROUPS: [&str; 3] = ["In progress", "Up next", "Done"];
+const TODAY_GROUPS: [&str; 5] = [
+    "Ready to merge",
+    "Needs you",
+    "In progress",
+    "Up next",
+    "Done since yesterday",
+];
+const READY: usize = 0;
+const NEEDS_YOU: usize = 1;
+const IN_PROGRESS: usize = 2;
+const UP_NEXT: usize = 3;
+const DONE_LATELY: usize = 4;
+const UP_NEXT_PER_PROJECT: usize = 5;
 const CLOSED_FOR: i64 = 86400;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -42,6 +56,24 @@ enum Mode {
 enum View {
     Workers,
     Issues,
+    Today,
+}
+
+#[derive(Clone)]
+struct TodayRow {
+    group: usize,
+    worker: Option<Worker>,
+    issue: Option<IssueRow>,
+}
+
+impl TodayRow {
+    fn id(&self) -> String {
+        match (&self.issue, &self.worker) {
+            (Some(i), _) => issue_id(i),
+            (None, Some(w)) => format!("worker:{}", w.id),
+            (None, None) => String::new(),
+        }
+    }
 }
 
 struct Board {
@@ -50,8 +82,11 @@ struct Board {
     everyone: Vec<Worker>,
     workers: Vec<Worker>,
     issues: Vec<IssueRow>,
+    today: Vec<TodayRow>,
+    day: String,
     worker_at: Option<i64>,
     issue_at: Option<String>,
+    today_at: Option<String>,
     show_closed: bool,
     version: i64,
     preview: (i64, String),
@@ -76,6 +111,65 @@ fn issue_group(i: &IssueRow) -> usize {
         "done" => 2,
         _ => 1,
     }
+}
+
+// Workers carry no pull request fields until PR tracking lands; this is the
+// one place that must then read them (open, not a draft, checks passing).
+fn merge_url(_w: &Worker) -> Option<&str> {
+    None
+}
+
+fn today_rows(everyone: &[Worker], issues: &[IssueRow], since: i64) -> Vec<TodayRow> {
+    let mut rows = Vec::new();
+    for w in everyone.iter().filter(|w| w.status != "closed") {
+        let group = match worker_group(w) {
+            _ if merge_url(w).is_some() => READY,
+            0 => NEEDS_YOU,
+            _ => IN_PROGRESS,
+        };
+        let issue = issues
+            .iter()
+            .find(|i| !w.task.is_empty() && i.tracker_id == w.tracker_id && i.issue.key == w.task)
+            .cloned();
+        rows.push(TodayRow {
+            group,
+            worker: Some(w.clone()),
+            issue,
+        });
+    }
+    let mut queued: HashMap<&str, usize> = HashMap::new();
+    for i in issues {
+        if worker_for(everyone, i).is_some_and(|w| w.status != "closed") {
+            continue;
+        }
+        let group = match i.issue.category.as_str() {
+            "doing" => IN_PROGRESS,
+            "done" if i.done_at >= since => DONE_LATELY,
+            "done" => continue,
+            _ => {
+                let n = queued.entry(&i.root).or_default();
+                *n += 1;
+                if *n > UP_NEXT_PER_PROJECT {
+                    continue;
+                }
+                UP_NEXT
+            }
+        };
+        rows.push(TodayRow {
+            group,
+            worker: None,
+            issue: Some(i.clone()),
+        });
+    }
+    rows.sort_by_key(|r| {
+        let when = match (&r.worker, &r.issue) {
+            (Some(w), _) => w.updated_at,
+            (None, Some(i)) if r.group == DONE_LATELY => i.done_at,
+            _ => 0,
+        };
+        (r.group, -when)
+    });
+    rows
 }
 
 fn color(state: &str) -> Color {
@@ -135,19 +229,38 @@ impl Board {
         issues.sort_by_key(issue_group);
         self.issue_at = keep(&self.issues, &issues, &self.issue_at, issue_id);
         self.issues = issues;
+
+        let (midnight, day) = local_day(t);
+        let (yesterday, _) = local_day(midnight - 1);
+        let today = today_rows(&self.everyone, &self.issues, yesterday);
+        self.today_at = keep(&self.today, &today, &self.today_at, TodayRow::id);
+        self.today = today;
+        self.day = day;
         self.retarget();
         Ok(())
     }
 
     fn issue(&self) -> Option<&IssueRow> {
-        let at = self.issue_at.as_ref()?;
-        self.issues.iter().find(|i| issue_id(i) == *at)
+        match self.view {
+            View::Workers => None,
+            View::Issues => {
+                let at = self.issue_at.as_ref()?;
+                self.issues.iter().find(|i| issue_id(i) == *at)
+            }
+            View::Today => self.today_row()?.issue.as_ref(),
+        }
+    }
+
+    fn today_row(&self) -> Option<&TodayRow> {
+        let at = self.today_at.as_ref()?;
+        self.today.iter().find(|r| r.id() == *at)
     }
 
     fn subject(&self) -> Option<&Worker> {
         match self.view {
             View::Workers => self.workers.iter().find(|w| Some(w.id) == self.worker_at),
             View::Issues => worker_for(&self.everyone, self.issue()?),
+            View::Today => self.today_row()?.worker.as_ref(),
         }
     }
 
@@ -181,6 +294,11 @@ impl Board {
             View::Issues => {
                 if let Some(next) = moved(&self.issues, &self.issue_at, delta, issue_id) {
                     self.issue_at = Some(next);
+                }
+            }
+            View::Today => {
+                if let Some(next) = moved(&self.today, &self.today_at, delta, TodayRow::id) {
+                    self.today_at = Some(next);
                 }
             }
         }
@@ -226,20 +344,36 @@ impl Board {
     }
 
     fn enter(&mut self) {
-        match (self.view, self.issue().map(|i| i.issue.key.clone())) {
+        let key = self.issue().map(|i| i.issue.key.clone());
+        match (self.view, key) {
             (View::Issues, Some(key)) => {
+                self.run(format!("start {key}"), None, vec!["start".into(), key]);
+            }
+            (View::Today, Some(key)) if self.subject().is_none() => {
+                if self.today_row().is_some_and(|r| r.group == DONE_LATELY) {
+                    self.flash = format!("{key} is done");
+                    return;
+                }
                 self.run(format!("start {key}"), None, vec!["start".into(), key]);
             }
             _ => self.act("focus", None),
         }
     }
 
-    fn open_ticket(&mut self) {
-        let Some(url) = self.issue().map(|i| i.issue.url.clone()) else {
+    fn open(&mut self) {
+        let ready = self
+            .subject()
+            .and_then(merge_url)
+            .filter(|_| self.view == View::Today)
+            .map(|url| ("open pull request", url.to_string()));
+        let ticket = self
+            .issue()
+            .map(|i| ("open ticket", i.issue.url.clone()));
+        let Some((label, url)) = ready.or(ticket) else {
             return;
         };
         let opener = if which("open").is_some() { "open" } else { "xdg-open" };
-        self.run("open ticket".into(), Some(opener.into()), vec![url]);
+        self.run(label.into(), Some(opener.into()), vec![url]);
     }
 
     fn key(&mut self, k: KeyEvent) -> Result<bool> {
@@ -251,10 +385,12 @@ impl Board {
                 KeyCode::Char('q') => return Ok(true),
                 KeyCode::Char('1') => self.view = View::Workers,
                 KeyCode::Char('2') => self.view = View::Issues,
+                KeyCode::Char('3') => self.view = View::Today,
                 KeyCode::Tab => {
                     self.view = match self.view {
                         View::Workers => View::Issues,
-                        View::Issues => View::Workers,
+                        View::Issues => View::Today,
+                        View::Today => View::Workers,
                     }
                 }
                 KeyCode::Char('j') | KeyCode::Down => self.step(1),
@@ -262,7 +398,7 @@ impl Board {
                 KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN / 2),
                 KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX / 2),
                 KeyCode::Enter => self.enter(),
-                KeyCode::Char('o') if self.view == View::Issues => self.open_ticket(),
+                KeyCode::Char('o') if self.view != View::Workers => self.open(),
                 KeyCode::Char('s') if self.view == View::Issues => {
                     self.run("sync".into(), None, vec!["sync".into()])
                 }
@@ -421,6 +557,80 @@ impl Board {
         (Some(header), lines, at)
     }
 
+    fn today_lines(&self, width: usize) -> (Option<Line<'static>>, Vec<Line<'static>>, usize) {
+        let count = |g: usize| self.today.iter().filter(|r| r.group == g).count();
+        let header = Line::from(vec![
+            Span::styled(format!("  {}   ", self.day), BOLD),
+            Span::styled(
+                format!(
+                    "{} ready to merge · {} need you · {} in progress · {} up next · {} done since yesterday",
+                    count(READY),
+                    count(NEEDS_YOU),
+                    count(IN_PROGRESS),
+                    count(UP_NEXT),
+                    count(DONE_LATELY)
+                ),
+                DIM,
+            ),
+        ]);
+        let label = |r: &TodayRow| match (&r.issue, &r.worker) {
+            (Some(i), _) => i.issue.key.clone(),
+            (None, Some(w)) => w.name.clone(),
+            (None, None) => String::new(),
+        };
+        let project = |r: &TodayRow| match (&r.issue, &r.worker) {
+            (Some(i), _) => i.project.clone(),
+            (None, Some(w)) => w.project.clone(),
+            (None, None) => String::new(),
+        };
+        let label_w = self.today.iter().map(|r| label(r).chars().count()).max().unwrap_or(0);
+        let project_w = self.today.iter().map(|r| project(r).chars().count()).max().unwrap_or(0);
+        let many = self.today.iter().any(|r| project(r) != project(&self.today[0]));
+        let project_w = if many { project_w + 2 } else { 0 };
+        let room = width.saturating_sub(label_w + project_w + 24);
+        let t = now();
+        let mut lines = Vec::new();
+        let mut at = 0;
+        for (g, name) in TODAY_GROUPS.iter().enumerate() {
+            heading(&mut lines, *name, count(g));
+            for r in self.today.iter().filter(|r| r.group == g) {
+                let on = Some(r.id()) == self.today_at;
+                if on {
+                    at = lines.len();
+                }
+                let title = match (&r.issue, &r.worker) {
+                    (Some(i), _) => i.issue.title.as_str(),
+                    (None, Some(w)) => w.note.as_str(),
+                    (None, None) => "",
+                };
+                let (state, style) = match &r.worker {
+                    Some(w) => (w.state(), Style::new().fg(color(&w.state()))),
+                    None => (r.issue.as_ref().map(|i| i.issue.status.clone()).unwrap_or_default(), DIM),
+                };
+                let since = match (&r.worker, &r.issue) {
+                    (Some(w), _) => age(t - w.updated_at),
+                    (None, Some(i)) if g == DONE_LATELY => age(t - i.done_at),
+                    _ => String::new(),
+                };
+                let mut spans = vec![
+                    Span::raw(if on { "› " } else { "  " }),
+                    Span::styled(format!("{:<label_w$}  ", label(r)), DIM),
+                    Span::styled(
+                        format!("{:<room$}", clip(title, room)),
+                        if on { BOLD } else { Style::new() },
+                    ),
+                    Span::styled(format!("  {:<12} ", clip(&state, 12)), style),
+                    Span::styled(format!("{since:>4}"), DIM),
+                ];
+                if many {
+                    spans.push(Span::styled(format!("  {}", project(r)), DIM));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+        (Some(header), lines, at)
+    }
+
     fn draw(&self, f: &mut Frame) {
         let [head, list, preview, foot] = Layout::vertical([
             Constraint::Length(2),
@@ -439,6 +649,8 @@ impl Board {
                 tab(View::Workers, "1 Workers"),
                 Span::raw("   "),
                 tab(View::Issues, "2 Issues"),
+                Span::raw("   "),
+                tab(View::Today, "3 Today"),
             ])),
             head,
         );
@@ -469,6 +681,7 @@ impl Board {
                 (None, lines, at)
             }
             View::Issues => self.issue_lines(list.width as usize),
+            View::Today => self.today_lines(list.width as usize),
         };
         let list = match header {
             Some(header) => {
@@ -490,7 +703,8 @@ impl Board {
                 Span::styled(
                     match view {
                         View::Workers => " enter focus · t tell · x close · a closed · tab issues · q quit",
-                        View::Issues => " enter start/focus · o open · s sync · t tell · x close · tab workers · q quit",
+                        View::Issues => " enter start/focus · o open · s sync · t tell · x close · tab today · q quit",
+                        View::Today => " enter focus/start · o open · t tell · x close · tab workers · q quit",
                     },
                     DIM,
                 ),
@@ -510,10 +724,11 @@ impl Board {
 
     fn draw_preview(&self, f: &mut Frame, area: Rect) {
         let subject = self.subject();
-        let title = match (subject, self.view, self.issue()) {
-            (Some(w), _, _) if w.branch.is_empty() => format!(" {} · {} ", w.name, w.cwd),
-            (Some(w), _, _) => format!(" {} · {} ", w.name, w.branch),
-            (None, View::Issues, Some(i)) => format!(" {} · no worker; enter starts one ", i.issue.key),
+        let title = match (subject, self.issue()) {
+            (Some(w), _) if w.branch.is_empty() => format!(" {} · {} ", w.name, w.cwd),
+            (Some(w), _) => format!(" {} · {} ", w.name, w.branch),
+            (None, Some(i)) if i.issue.category == "done" => format!(" {} · done ", i.issue.key),
+            (None, Some(i)) => format!(" {} · no worker; enter starts one ", i.issue.key),
             _ => String::new(),
         };
         let block = Block::new()
@@ -622,8 +837,11 @@ pub fn run() -> Result<()> {
         everyone: Vec::new(),
         workers: Vec::new(),
         issues: Vec::new(),
+        today: Vec::new(),
+        day: String::new(),
         worker_at: None,
         issue_at: None,
+        today_at: None,
         show_closed: false,
         version: -1,
         preview: (0, String::new()),
