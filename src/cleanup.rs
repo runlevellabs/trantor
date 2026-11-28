@@ -140,10 +140,20 @@ fn branch(p: &Project, w: &Worker, dry: bool, wt: Act) -> Outcome {
     let default = git::default_branch(&p.root);
     let default_ref = default.as_ref().map(|d| format!("refs/heads/{d}"));
     let merged_into = |target: &str| git::ok(&p.root, &["merge-base", "--is-ancestor", &sha, target]);
+    let pr_merged = w.pr_state == "merged" && !w.pr_head.is_empty();
     let into = if merged_into("HEAD") {
         "HEAD".to_string()
     } else if let Some(d) = default.as_ref().filter(|_| merged_into(default_ref.as_deref().unwrap_or(""))) {
         d.clone()
+    } else if pr_merged && sha == w.pr_head {
+        format!("pull request #{}", w.pr_number)
+    } else if pr_merged {
+        let ahead = git(&p.root, &["rev-list", "--count", &sha, "--not", &w.pr_head]);
+        let ahead = ahead.unwrap_or_else(|_| "?".into());
+        return outcome(
+            Act::Kept,
+            format!("unmerged: {ahead} commit(s) not in merged pull request #{}", w.pr_number),
+        );
     } else {
         let mut args = vec!["rev-list", "--count", sha.as_str(), "--not", "HEAD"];
         if let Some(r) = &default_ref {
@@ -164,9 +174,9 @@ fn branch(p: &Project, w: &Worker, dry: bool, wt: Act) -> Outcome {
     let deleted = if into == "HEAD" {
         git(&p.root, &["branch", "-d", name])
     } else {
-        // git branch -d only checks HEAD and the upstream. The ancestry test
-        // above proved the branch is in the default branch; the old-value
-        // guard refuses if it moved since.
+        // git branch -d only checks HEAD and the upstream. The ancestry test or
+        // the merged pull request's head proved every commit merged; the
+        // old-value guard refuses if the branch moved since.
         git(&p.root, &["update-ref", "-d", &head, &sha])
     };
     match deleted {

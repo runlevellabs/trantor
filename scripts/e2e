@@ -296,8 +296,8 @@ ok "start again focuses"
 
 # pull requests from the stub gh: stored, shown, announced once per PR
 pr() {
-  printf '[{"number": %s, "url": "https://github.com/example/e2e/pull/%s", "state": "%s", "isDraft": %s, "headRefOid": "abc123", "statusCheckRollup": %s}]\n' \
-    "$2" "$2" "$3" "$4" "$5" > "$GH_STUB/$(printf %s "$1" | tr / _).json"
+  printf '[{"number": %s, "url": "https://github.com/example/e2e/pull/%s", "state": "%s", "isDraft": %s, "headRefOid": "%s", "statusCheckRollup": %s}]\n' \
+    "$2" "$2" "$3" "$4" "${6:-abc123}" "$5" > "$GH_STUB/$(printf %s "$1" | tr / _).json"
 }
 wfield() { cog status --json | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]'; }
 await() {
@@ -400,6 +400,36 @@ has "Done since yesterday 2" "$screen" "today lists tickets done since yesterday
 rex send-key -s "$REX_SESSION" -b "$board" q
 board=
 ok "today view after close-out"
+
+# a merged pull request closes its worker; main never gets the commits, as
+# after a squash merge, so only the PR head proves the branch merged
+commit2="git add f.txt && git commit -q -m one && echo 2 >> f.txt && git commit -q -am two"
+echo "TASK: merge" | cog spawn zeta --worktree --command "$T/agent" \
+  --env "AGENT_WORK=echo 1 > f.txt && $commit2" > /dev/null
+echo "TASK: extra" | cog spawn eta --worktree --command "$T/agent" \
+  --env "AGENT_WORK=echo 1 > f.txt && $commit2" > /dev/null
+echo "TASK: dirty" | cog spawn theta --worktree --command "$T/agent" \
+  --env "AGENT_WORK=echo 1 > f.txt && $commit2 && echo wip > wip.txt" > /dev/null
+for w in zeta eta theta; do
+  rc cog wait --for 30s "$w"
+  has "$w DONE" "$out" "$w reports"
+done
+pr cogitor/zeta 21 MERGED false '[]' "$(git rev-parse cogitor/zeta)"
+pr cogitor/eta 22 MERGED false '[]' "$(git rev-parse cogitor/eta~1)"
+pr cogitor/theta 23 MERGED false '[]' "$(git rev-parse cogitor/theta)"
+await zeta status closed "a merged pull request closes its worker"
+await eta status closed "a merged pull request with an extra local commit closes its worker"
+[ ! -e .cogitor/worktrees/zeta ] || fail "a merged worker's worktree goes"
+git show-ref -q --verify refs/heads/cogitor/zeta && fail "a branch merged at its tip is deleted"
+git show-ref -q --verify refs/heads/cogitor/eta || fail "a branch with an extra commit stays"
+has "branch cogitor/eta kept (unmerged: 1 commit(s) not in merged pull request #22)" \
+  "$(cat "$COGITOR_HOME/daemon.log")" "close-out says how many commits are unmerged"
+await theta note "pull request #23 is merged, but uncommitted work is here" "the dirty worker says why"
+[ "$(wstatus theta)" != closed ] || fail "a merged worker with uncommitted work stays"
+[ -f .cogitor/worktrees/theta/wip.txt ] || fail "uncommitted work still on disk"
+git show-ref -q --verify refs/heads/cogitor/theta || fail "the dirty worker's branch stays"
+cog close theta > /dev/null
+ok "close-out on a merged pull request"
 
 echo
 echo "e2e passed: $pass checks"

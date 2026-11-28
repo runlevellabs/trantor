@@ -391,31 +391,36 @@ fn announce(store: &Store, w: &Worker, number: i64, url: &str) -> Result<()> {
     Ok(())
 }
 
-// A ticket that reached Done closes its worker and cleans up. Uncommitted
-// work is never closed over: the worker stays and says why.
+// A ticket that reached Done or a merged pull request closes its worker and
+// cleans up. Uncommitted work is never closed over: the worker stays and says why.
 pub fn close_out(store: &Store) -> Result<()> {
     let issues = store.issues(None)?;
     for w in store.workers(None)? {
-        if w.task.is_empty() || w.status == "closed" {
+        if w.status == "closed" {
             continue;
         }
-        let done = issues.iter().any(|i| {
-            i.tracker_id == w.tracker_id && i.issue.key == w.task && i.issue.category == "done"
-        });
-        if !done {
+        let done = !w.task.is_empty()
+            && issues.iter().any(|i| {
+                i.tracker_id == w.tracker_id && i.issue.key == w.task && i.issue.category == "done"
+            });
+        let why = if done {
+            format!("{} is done", w.task)
+        } else if w.pr_state == "merged" {
+            format!("pull request #{} is merged", w.pr_number)
+        } else {
             continue;
-        }
-        let dirty = git(std::path::Path::new(&w.cwd), &["status", "--porcelain"])
+        };
+        let dirty = git(Path::new(&w.cwd), &["status", "--porcelain"])
             .map(|s| !s.is_empty())
             .unwrap_or(false);
         if dirty {
-            let note = format!("{} is done, but uncommitted work is here", w.task);
+            let note = format!("{why}, but uncommitted work is here");
             if w.note != note {
                 store.update(w.id, &[("note", &note)])?;
             }
             continue;
         }
-        println!("{} is done; closing {}/{}", w.task, w.project, w.name);
+        println!("{why}; closing {}/{}", w.project, w.name);
         if let Err(e) = worker::close(store, std::slice::from_ref(&w), false) {
             eprintln!("{}/{}: {e:#}", w.project, w.name);
         }
