@@ -137,7 +137,7 @@ fn track() {
     let Ok(store) = Store::open() else {
         return;
     };
-    let every = env::var("COGITOR_TRACK_SECS")
+    let every = env::var("TRANTOR_TRACK_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
@@ -172,7 +172,7 @@ fn check(store: &Store, w: &Worker, slow: bool) -> Result<()> {
     let dead = match backend.state(&pane) {
         PaneState::Live => None,
         PaneState::Exited => Some(format!(
-            "DEAD the worker process exited without a report; run: cogitor peek {}",
+            "DEAD the worker process exited without a report; run: trantor peek {}",
             w.name
         )),
         PaneState::Gone => Some("DEAD the pane is gone and no report was written".to_string()),
@@ -207,7 +207,7 @@ fn check(store: &Store, w: &Worker, slow: bool) -> Result<()> {
             &[("quiet_reported", &true)],
             "quiet",
             &format!(
-                "QUIET screen unchanged for {} and no report; run: cogitor peek {}",
+                "QUIET screen unchanged for {} and no report; run: trantor peek {}",
                 age(t - w.screen_since),
                 w.name
             ),

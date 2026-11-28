@@ -10,6 +10,8 @@ use crate::store::{Store, Worker};
 use crate::util::{newest_mtime, now, run, table, which};
 
 const STATE_DAYS: i64 = 7;
+// Branches this tool creates; cogitor/ is from before the rename to trantor.
+const OURS: [&str; 2] = ["trantor/", "cogitor/"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Act {
@@ -33,10 +35,10 @@ fn outcome(act: Act, info: impl Into<String>) -> Outcome {
     }
 }
 
-// The only way cogitor removes files. Never rm, git clean,
+// The only way trantor removes files. Never rm, git clean,
 // git worktree remove --force or git branch -D.
 fn trash(path: &Path) -> Result<()> {
-    let mut cmd = if let Some(custom) = env::var_os("COGITOR_TRASH") {
+    let mut cmd = if let Some(custom) = env::var_os("TRANTOR_TRASH") {
         Command::new(custom)
     } else if let Some(native) = which("trash") {
         Command::new(native)
@@ -45,7 +47,7 @@ fn trash(path: &Path) -> Result<()> {
         gio.arg("trash");
         gio
     } else {
-        bail!("no Trash command found; set COGITOR_TRASH");
+        bail!("no Trash command found; set TRANTOR_TRASH");
     };
     run(cmd.arg(path)).map(drop)
 }
@@ -111,7 +113,7 @@ fn worktree(p: &Project, w: &Worker, dry: bool) -> Outcome {
 // Run after worktree(): a branch checked out in a worktree stays.
 fn branch(p: &Project, w: &Worker, dry: bool, wt: Act) -> Outcome {
     let name = &w.branch;
-    if !name.starts_with("cogitor/") {
+    if !OURS.iter().any(|prefix| name.starts_with(prefix)) {
         return outcome(Act::None, "");
     }
     let head = format!("refs/heads/{name}");
@@ -247,7 +249,7 @@ pub fn hint(workers: &[Worker]) -> Option<String> {
     (due > 0).then(|| {
         format!(
             "cleanup: {due} closed worker(s) still have a worktree on disk or state older than \
-             {STATE_DAYS}d; run: cogitor clean"
+             {STATE_DAYS}d; run: trantor clean"
         )
     })
 }
@@ -321,6 +323,7 @@ pub fn clean(store: &Store, p: &Project, dry: bool, days: i64) -> Result<()> {
         &[
             "for-each-ref",
             "--format=%(refname:short)",
+            "refs/heads/trantor/",
             "refs/heads/cogitor/",
         ],
     )

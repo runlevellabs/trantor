@@ -22,7 +22,7 @@ pub fn add(store: &Store, account: Account) -> Result<()> {
     };
     let id = store.tracker_upsert(&account)?;
     println!("tracker {id}: {} {} as {name}", account.kind, account.site);
-    println!("next: cogitor link KEY, from the repository that project's tickets belong to");
+    println!("next: trantor link KEY, from the repository that project's tickets belong to");
     Ok(())
 }
 
@@ -46,7 +46,7 @@ fn login(account: &Account) -> Result<String> {
 pub fn list(store: &Store) -> Result<()> {
     let trackers = store.trackers()?;
     if trackers.is_empty() {
-        println!("no trackers yet; add one with: cogitor tracker add jira --site URL --account EMAIL");
+        println!("no trackers yet; add one with: trantor tracker add jira --site URL --account EMAIL");
         return Ok(());
     }
     let links = store.links()?;
@@ -85,10 +85,10 @@ pub fn link(
     let trackers = store.trackers()?;
     let id = match (tracker_id, trackers.as_slice()) {
         (Some(id), _) if trackers.iter().any(|t| t.id == id) => id,
-        (Some(id), _) => bail!("no tracker {id}; see: cogitor tracker ls"),
+        (Some(id), _) => bail!("no tracker {id}; see: trantor tracker ls"),
         (None, [only]) => only.id,
-        (None, []) => bail!("no trackers yet; add one with: cogitor tracker add"),
-        (None, _) => bail!("several trackers exist; pass --tracker ID (see: cogitor tracker ls)"),
+        (None, []) => bail!("no trackers yet; add one with: trantor tracker add"),
+        (None, _) => bail!("several trackers exist; pass --tracker ID (see: trantor tracker ls)"),
     };
     let filter = filter.unwrap_or_else(|| DEFAULT_FILTER.to_string());
     store.link_set(id, key, project.id, &filter)?;
@@ -145,7 +145,7 @@ pub fn issues(store: &Store, project: Option<&Project>, json: bool) -> Result<()
         return Ok(());
     }
     if issues.is_empty() {
-        println!("no issues cached; link a project with: cogitor link KEY");
+        println!("no issues cached; link a project with: trantor link KEY");
         return Ok(());
     }
     let workers = store.workers(None)?;
@@ -213,7 +213,7 @@ fn link_for(store: &Store, prefix: &str) -> Result<Link> {
         .links()?
         .into_iter()
         .find(|l| l.key == prefix)
-        .with_context(|| format!("no project is linked to {prefix}; run: cogitor link {prefix}"))
+        .with_context(|| format!("no project is linked to {prefix}; run: trantor link {prefix}"))
 }
 
 fn client(store: &Store, tracker_id: i64) -> Result<Box<dyn Tracker>> {
@@ -287,10 +287,11 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
         }
         store.archive(w.id)?;
     }
+    project.carry_over(store)?;
 
     let client = client(store, link.tracker_id)?;
     let detail = client.get(&key)?;
-    let branch = format!("cogitor/{key}");
+    let branch = format!("trantor/{key}");
     worker::spawn(
         store,
         &project,

@@ -1,35 +1,35 @@
 #!/usr/bin/env bash
 # Live end-to-end run. Drives real tabs in a Rex session of its own with stub
 # agents, in a throwaway repository and state directory. Needs a running Rex
-# server, git and jq.
+# server, git, jq and sqlite3.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${COGITOR_BIN:-$here/target/debug/cogitor}
+BIN=${TRANTOR_BIN:-$here/target/debug/trantor}
 [ -x "$BIN" ] || { echo "e2e: build first: cargo build" >&2; exit 1; }
 rex ls --autostart=false > /dev/null || { echo "e2e: start Rex first" >&2; exit 1; }
 
 T=$(mktemp -d)
-export COGITOR_HOME="$T/home"
+export TRANTOR_HOME="$T/home"
 export TRASH_DIR="$T/trash"
-export COGITOR_TRASH="$T/to-trash"
+export TRANTOR_TRASH="$T/to-trash"
 export XDG_CONFIG_HOME="$T/config"
-export COGITOR_TRACK_SECS=1
+export TRANTOR_TRACK_SECS=1
 mkdir -p "$TRASH_DIR"
-cat > "$COGITOR_TRASH" <<'EOF'
+cat > "$TRANTOR_TRASH" <<'EOF'
 #!/bin/sh
 mv "$1" "$TRASH_DIR/$(basename "$1").$$"
 EOF
-chmod +x "$COGITOR_TRASH"
+chmod +x "$TRANTOR_TRASH"
 
 # A stub agent: reports once, then reports again for every line it is told.
 cat > "$T/agent" <<'EOF'
 #!/bin/sh
 [ -n "${AGENT_WORK:-}" ] && sh -c "$AGENT_WORK"
-printf 'STATUS: %s\nSUMMARY: first turn\n' "${AGENT_STATUS:-DONE}" > "$COGITOR_REPORT"
-[ -n "${SHARED_DIR:-}" ] && printf 'SHARED_DIR: %s\n' "$SHARED_DIR" >> "$COGITOR_REPORT"
+printf 'STATUS: %s\nSUMMARY: first turn\n' "${AGENT_STATUS:-DONE}" > "$TRANTOR_REPORT"
+[ -n "${SHARED_DIR:-}" ] && printf 'SHARED_DIR: %s\n' "$SHARED_DIR" >> "$TRANTOR_REPORT"
 while read -r line; do
-  printf 'STATUS: DONE\nSUMMARY: told: %s\n' "$line" > "$COGITOR_REPORT"
+  printf 'STATUS: DONE\nSUMMARY: told: %s\n' "$line" > "$TRANTOR_REPORT"
 done
 EOF
 chmod +x "$T/agent"
@@ -50,18 +50,18 @@ export PATH="$T/bin:$PATH"
 # A stub claude: records its arguments, then behaves like the stub agent.
 cat > "$T/bin/claude" <<EOF
 #!/bin/sh
-printf '%s\n' "\$@" > "$T/claude-\$COGITOR_WORKER.args"
+printf '%s\n' "\$@" > "$T/claude-\$TRANTOR_WORKER.args"
 exec "$T/agent"
 EOF
 chmod +x "$T/bin/claude"
 
 # A stub opener for the board's o key: records the URL, opens nothing.
-export COGITOR_OPENER="$T/bin/opener"
-cat > "$COGITOR_OPENER" <<EOF
+export TRANTOR_OPENER="$T/bin/opener"
+cat > "$TRANTOR_OPENER" <<EOF
 #!/bin/sh
 printf '%s\n' "\$1" >> "$T/opened"
 EOF
-chmod +x "$COGITOR_OPENER"
+chmod +x "$TRANTOR_OPENER"
 
 REPO="$T/repo"
 git init -q -b main "$REPO"
@@ -76,6 +76,7 @@ fail() { printf 'FAIL %s\n' "$1" >&2; [ $# -gt 1 ] && printf '%s\n' "$2" >&2; ex
 has() { case "$2" in *"$1"*) ;; *) fail "$3" "wanted: $1
 got: $2" ;; esac; }
 cog() { "$BIN" "$@"; }
+db() { sqlite3 -cmd ".timeout 5000" "$TRANTOR_HOME/trantor.db" "$@"; }
 rc() { set +e; "$@" > "$T/out" 2>&1; code=$?; set -e; out=$(cat "$T/out"); }
 
 finish() {
@@ -83,6 +84,9 @@ finish() {
     cog close --keep "$id" > /dev/null 2>&1 || true
   done
   cog daemon stop > /dev/null 2>&1 || true
+  for h in "$T/state-old" "$T/state-new"; do
+    [ ! -d "$h" ] || TRANTOR_HOME="$h" cog daemon stop > /dev/null 2>&1 || true
+  done
   [ -z "${session:-}" ] || rex kill "$session" > /dev/null 2>&1 || true
   [ -z "${far:-}" ] || rex kill "$far" > /dev/null 2>&1 || true
   echo "state kept for inspection: $T"
@@ -98,11 +102,11 @@ export REX_CLIENT=e2e-no-app
 
 # the skill built into the binary; no terminal, project or daemon needed
 outside() { (cd "$T" && env -u REX_SESSION -u REX_SERVER -u REX_BLOCK HOME="$T/fakehome" "$BIN" "$@"); }
-SKILL="$T/skills/cogitor/SKILL.md"
+SKILL="$T/skills/trantor/SKILL.md"
 outside skill show > "$T/skill.md"
-cmp -s "$T/skill.md" "$here/skills/cogitor/SKILL.md" || fail "skill show prints the skill"
+cmp -s "$T/skill.md" "$here/skills/trantor/SKILL.md" || fail "skill show prints the skill"
 has "$SKILL" "$(outside skill install --dir "$T/skills")" "install prints the path"
-cmp -s "$SKILL" "$here/skills/cogitor/SKILL.md" || fail "install writes the skill"
+cmp -s "$SKILL" "$here/skills/trantor/SKILL.md" || fail "install writes the skill"
 has "is up to date" "$(outside skill install --dir "$T/skills")" "install again is up to date"
 echo "local edit" >> "$SKILL"
 rc outside skill install --dir "$T/skills"
@@ -110,23 +114,26 @@ rc outside skill install --dir "$T/skills"
 has "differs" "$out" "install says the file differs"
 has "local edit" "$(cat "$SKILL")" "changed file left alone"
 outside skill install --dir "$T/skills" --force > /dev/null
-cmp -s "$SKILL" "$here/skills/cogitor/SKILL.md" || fail "--force replaces the file"
-has "$T/fakehome/.claude/skills/cogitor/SKILL.md" "$(outside skill install)" "install defaults to ~/.claude/skills"
+cmp -s "$SKILL" "$here/skills/trantor/SKILL.md" || fail "--force replaces the file"
+has "$T/fakehome/.claude/skills/trantor/SKILL.md" "$(outside skill install)" "install defaults to ~/.claude/skills"
 ok "skill"
 
 # init
 out=$(cog init)
 has "no workers yet" "$out" "init lists no workers"
-[ -f .cogitor/ledger.md ] || fail "init writes the ledger"
+[ -f .trantor/ledger.md ] || fail "init writes the ledger"
 [ -z "$(git status --porcelain)" ] || fail "state directory ignores itself"
 ok "init"
 
-# spawn, report, wait
+# spawn, report, wait; extra rules come from the old protocol file while it is the only one
+mkdir -p "$XDG_CONFIG_HOME/cogitor"
+echo "Rule from the old protocol file." > "$XDG_CONFIG_HOME/cogitor/protocol.md"
 echo "TASK: say done" | cog spawn alpha --command "$T/agent" > /dev/null
 rc cog wait --for 30s
 [ "$code" = 0 ] || fail "wait returns 0 on a report" "$out"
-has "alpha DONE $REPO/.cogitor/workers/alpha/report.md" "$out" "wait prints the report event"
-has "Worker protocol" "$(cat .cogitor/workers/alpha/spec.md)" "spec carries the protocol"
+has "alpha DONE $REPO/.trantor/workers/alpha/report.md" "$out" "wait prints the report event"
+has "Worker protocol" "$(cat .trantor/workers/alpha/spec.md)" "spec carries the protocol"
+has "Rule from the old protocol file." "$(cat .trantor/workers/alpha/spec.md)" "spec carries the old protocol file"
 ok "spawn and report"
 
 rc cog wait --for 5s
@@ -138,9 +145,9 @@ cog tell alpha "second round" > /dev/null
 rc cog wait --for 30s alpha
 [ "$code" = 0 ] || fail "wait returns 0 after a follow-up" "$out"
 has "alpha DONE" "$out" "follow-up reports"
-has "Orchestrator follow-up 2" "$(cat .cogitor/workers/alpha/report.md)" "worker received the follow-up"
-[ -f .cogitor/workers/alpha/report.1.md ] || fail "first report archived"
-has "second round" "$(cat .cogitor/workers/alpha/notes/2.md)" "note written"
+has "Orchestrator follow-up 2" "$(cat .trantor/workers/alpha/report.md)" "worker received the follow-up"
+[ -f .trantor/workers/alpha/report.1.md ] || fail "first report archived"
+has "second round" "$(cat .trantor/workers/alpha/notes/2.md)" "note written"
 ok "tell"
 
 # peek, status
@@ -150,11 +157,16 @@ has "alpha" "$(cog status)" "status lists the worker"
 cog peek alpha 5 > /dev/null || fail "peek"
 ok "status and peek"
 
-# statuses other than DONE
+# statuses other than DONE; the new protocol file wins over the old one
+mkdir -p "$XDG_CONFIG_HOME/trantor"
+echo "Rule from the new protocol file." > "$XDG_CONFIG_HOME/trantor/protocol.md"
 echo "TASK: ask" | cog spawn asker --command "$T/agent" --env AGENT_STATUS=QUESTION > /dev/null
 rc cog wait --for 30s
 has "asker QUESTION" "$out" "QUESTION status passes through"
 ok "question"
+has "Rule from the new protocol file." "$(cat .trantor/workers/asker/spec.md)" "spec carries the new protocol file"
+case "$(cat .trantor/workers/asker/spec.md)" in *"old protocol file"*) fail "the old protocol file is read only without a new one" ;; esac
+ok "protocol file: the new one, else the old one"
 
 # project environment defaults; a flag wins over a default
 has "no environment defaults" "$(cog env)" "env starts empty"
@@ -163,7 +175,7 @@ has "SHARED_DIR=<root>/target" "$(cog env)" "env lists a default"
 echo "TASK: env" | cog spawn envy --command "$T/agent" --env AGENT_STATUS=DONE > /dev/null
 rc cog wait --for 30s envy
 has "envy DONE" "$out" "a flag wins over a default"
-has "SHARED_DIR: $REPO/target" "$(cat .cogitor/workers/envy/report.md)" "worker gets the default with <root> filled in"
+has "SHARED_DIR: $REPO/target" "$(cat .trantor/workers/envy/report.md)" "worker gets the default with <root> filled in"
 cog env unset SHARED_DIR AGENT_STATUS > /dev/null
 has "no environment defaults" "$(cog env)" "env unset removes defaults"
 rc cog env set 1BAD=x
@@ -207,9 +219,9 @@ has "--model claude-flag-model --effort medium" "$(args flagged)" "flags win ove
 has "worker.model = provider default (default)" "$(cog config --unset worker.model)" "config --unset restores the default"
 [ -z "$(cog config worker.model)" ] || fail "an unset model is empty"
 cog config --unset worker.effort > /dev/null
-echo "TASK: defaults" | COGITOR_CLAUDE_MODEL=claude-env-model cog spawn plain --env "PATH=$PATH" > /dev/null
+echo "TASK: defaults" | TRANTOR_CLAUDE_MODEL=claude-env-model cog spawn plain --env "PATH=$PATH" > /dev/null
 rc cog wait --for 30s plain
-has "--model claude-env-model --effort high" "$(args plain)" "COGITOR_CLAUDE_MODEL is the fallback below the setting"
+has "--model claude-env-model --effort high" "$(args plain)" "TRANTOR_CLAUDE_MODEL is the fallback below the setting"
 cog close conf flagged plain > /dev/null
 ok "settings reach new workers"
 
@@ -218,18 +230,18 @@ echo "TASK: commit" | cog spawn beta --worktree --command "$T/agent" \
   --env "AGENT_WORK=echo hi > f.txt && git add f.txt && git commit -q -m beta" > /dev/null
 rc cog wait --for 30s beta
 has "beta DONE" "$out" "worktree worker reports"
-[ "$(git -C .cogitor/worktrees/beta branch --show-current)" = cogitor/beta ] || fail "worktree on its branch"
+[ "$(git -C .trantor/worktrees/beta branch --show-current)" = trantor/beta ] || fail "worktree on its branch"
 out=$(cog close beta)
 has "worktree moved to Trash" "$out" "clean worktree trashed"
-has "branch cogitor/beta kept (unmerged: 1 commit(s) not on main)" "$out" "unmerged branch kept"
-[ ! -e .cogitor/worktrees/beta ] || fail "worktree gone from disk"
-git merge -q cogitor/beta
+has "branch trantor/beta kept (unmerged: 1 commit(s) not on main)" "$out" "unmerged branch kept"
+[ ! -e .trantor/worktrees/beta ] || fail "worktree gone from disk"
+git merge -q trantor/beta
 out=$(cog clean --dry-run)
 has "would delete" "$out" "dry run plans the branch delete"
-git show-ref -q --verify refs/heads/cogitor/beta || fail "dry run changes nothing"
+git show-ref -q --verify refs/heads/trantor/beta || fail "dry run changes nothing"
 out=$(cog clean)
 has "deleted" "$out" "clean deletes the merged branch"
-git show-ref -q --verify refs/heads/cogitor/beta && fail "merged branch still there"
+git show-ref -q --verify refs/heads/trantor/beta && fail "merged branch still there"
 ok "worktree cleanup"
 
 # dirty worktree survives close
@@ -239,8 +251,8 @@ rc cog wait --for 30s gamma
 out=$(cog close gamma)
 has "worktree kept" "$out" "dirty worktree kept"
 has "uncommitted changes in 1 path(s)" "$out" "close says why"
-[ -f .cogitor/worktrees/gamma/wip.txt ] || fail "uncommitted work still on disk"
-has "run: cogitor clean" "$(cog status)" "status hints at cleanup"
+[ -f .trantor/worktrees/gamma/wip.txt ] || fail "uncommitted work still on disk"
+has "run: trantor clean" "$(cog status)" "status hints at cleanup"
 ok "dirty worktree kept"
 
 # dead worker
@@ -268,7 +280,7 @@ rc cog wait --no-such-flag
 ok "timeout"
 
 # agent hooks: exact state without waiting for the screen to go quiet
-hook() { printf '%s' "$1" | COGITOR_PROJECT="$REPO" COGITOR_WORKER=hooked cog hook; }
+hook() { printf '%s' "$1" | TRANTOR_PROJECT="$REPO" TRANTOR_WORKER=hooked cog hook; }
 state() { cog status --json | jq -r --arg n "$1" '.[] | select(.name == $n) | .state'; }
 echo "TASK: wait for hooks" | cog spawn hooked --command "sleep 600" > /dev/null
 hook '{"hook_event_name":"UserPromptSubmit"}'
@@ -287,12 +299,12 @@ hook '{"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[],"
 rc cog wait --for 5s hooked
 has "hooked IDLE" "$out" "a stop without a report is delivered"
 cog tell hooked "report now" > /dev/null
-printf 'STATUS: BLOCKED\nSUMMARY: no network\n' > .cogitor/workers/hooked/report.md
+printf 'STATUS: BLOCKED\nSUMMARY: no network\n' > .trantor/workers/hooked/report.md
 hook '{"hook_event_name":"Stop"}'
 rc cog wait --for 2s hooked
 has "hooked BLOCKED" "$out" "a stop with a report is delivered at once"
 [ "$(cog status --json | jq -r '.[] | select(.name == "hooked") | .note')" = "no network" ] || fail "summary kept"
-jq -e '.hooks.Stop[0].hooks[0].command | test("hook")' .cogitor/workers/hooked/hooks.json > /dev/null || fail "hook settings written"
+jq -e '.hooks.Stop[0].hooks[0].command | test("hook")' .trantor/workers/hooked/hooks.json > /dev/null || fail "hook settings written"
 ok "hooks"
 
 # board: renders the workers, and a key press closes one
@@ -381,6 +393,11 @@ cat > "$ISSUES" <<'EOF'
 ]
 EOF
 has "as test" "$(cog tracker add file --site "$ISSUES" --account test)" "file tracker added"
+[ "$(db "SELECT secret FROM trackers")" = trantor-file ] || fail "a new tracker's keychain service is trantor-KIND"
+db "UPDATE trackers SET secret = 'cogitor-file'"
+cog tracker add file --site "$ISSUES" --account test > /dev/null
+[ "$(db "SELECT secret FROM trackers")" = cogitor-file ] || fail "a tracker added again keeps its keychain service"
+ok "keychain service"
 out=$(cog link TK)
 has "2 issue(s) cached" "$out" "link caches the project's issues only"
 out=$(cog issues)
@@ -424,8 +441,8 @@ out=$(cog start TK-1 --command "$T/agent")
 has "TK-1 moved to In Progress" "$out" "start advances the ticket"
 [ "$(fstatus TK-1)" = "In Progress" ] || fail "advance rewrites the file"
 has "In Progress" "$(cog issues | grep TK-1)" "issues shows the new status"
-has "Do the first thing." "$(cat .cogitor/workers/tk-1/spec.md)" "spec carries the description"
-[ "$(git -C .cogitor/worktrees/tk-1 branch --show-current)" = cogitor/TK-1 ] || fail "ticket worker on its branch"
+has "Do the first thing." "$(cat .trantor/workers/tk-1/spec.md)" "spec carries the description"
+[ "$(git -C .trantor/worktrees/tk-1 branch --show-current)" = trantor/TK-1 ] || fail "ticket worker on its branch"
 rc cog wait --for 30s tk-1
 has "tk-1 DONE" "$out" "ticket worker reports"
 ok "start"
@@ -470,12 +487,12 @@ PASSING='[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCE
 FAILING='[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]'
 PENDING='[{"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}]'
 
-pr cogitor/TK-1 12 OPEN true '[]'
+pr trantor/TK-1 12 OPEN true '[]'
 await tk-1 pr_draft true "a draft pull request is stored"
 sleep 2
 [ "$(comments TK-1)" = 0 ] || fail "a draft is not announced"
 [ "$(fstatus TK-1)" = "In Progress" ] || fail "a draft leaves the ticket where it is"
-pr cogitor/TK-1 12 OPEN false "$PASSING"
+pr trantor/TK-1 12 OPEN false "$PASSING"
 await tk-1 pr_checks passing "checks summed up as passing"
 await_comments TK-1 1 "the ticket gets one comment"
 has "Pull request #12: https://github.com/example/e2e/pull/12" "$(jq -r '.[] | select(.key == "TK-1") | .comments[0]' "$ISSUES")" "the comment carries the URL"
@@ -484,7 +501,7 @@ has "Pull request #12: https://github.com/example/e2e/pull/12" "$(jq -r '.[] | s
 [ "$(wfield tk-1 pr_state)" = open ] || fail "status --json has the state"
 [ "$(wfield tk-1 pr_head)" = abc123 ] || fail "status --json has the head commit"
 [ "$(wfield tk-1 pr_url)" = https://github.com/example/e2e/pull/12 ] || fail "status --json has the URL"
-pr cogitor/TK-1 12 OPEN false "$FAILING"
+pr trantor/TK-1 12 OPEN false "$FAILING"
 await tk-1 pr_checks failing "checks summed up as failing"
 sleep 2
 [ "$(comments TK-1)" = 1 ] || fail "a pull request is announced once"
@@ -522,14 +539,14 @@ ok "open picks the pull request or the ticket"
 
 cog start TK-2 --command "$T/agent" > /dev/null
 rc cog wait --for 30s tk-2
-pr cogitor/TK-2 13 OPEN false "$PENDING"
+pr trantor/TK-2 13 OPEN false "$PENDING"
 await tk-2 pr_checks pending "checks summed up as pending"
 await_comments TK-2 1 "a ticket without a review step still gets the comment"
 [ "$(fstatus TK-2)" = "In Progress" ] || fail "a workflow without review leaves the ticket where it is"
 ok "no review step"
 
 # today view: every project on one screen, grouped by what needs the user
-pr cogitor/TK-1 12 OPEN false "$PASSING"
+pr trantor/TK-1 12 OPEN false "$PASSING"
 await tk-1 pr_checks passing "checks back to passing"
 cog sync > /dev/null
 board=$(cog up | awk '{ print $NF }')
@@ -550,7 +567,7 @@ opened https://github.com/example/e2e/pull/12 "o in today opens the pull request
 rex send-key -s "$REX_SESSION" -b "$board" q
 board=
 ok "today view"
-echo wip > .cogitor/worktrees/tk-2/wip.txt
+echo wip > .trantor/worktrees/tk-2/wip.txt
 jq '(.[] | select(.key == "TK-1" or .key == "TK-2")) |= (.status = "Done" | .category = "done")' \
   "$ISSUES" > "$T/issues.next"
 mv "$T/issues.next" "$ISSUES"
@@ -559,9 +576,9 @@ for _ in $(seq 40); do
   sleep 0.5
 done
 [ "$(wstatus tk-1)" = closed ] || fail "a done ticket closes its worker"
-[ ! -e .cogitor/worktrees/tk-1 ] || fail "a done ticket's worktree goes"
+[ ! -e .trantor/worktrees/tk-1 ] || fail "a done ticket's worktree goes"
 [ "$(wstatus tk-2)" != closed ] || fail "a worker with uncommitted work stays"
-[ -f .cogitor/worktrees/tk-2/wip.txt ] || fail "uncommitted work still on disk"
+[ -f .trantor/worktrees/tk-2/wip.txt ] || fail "uncommitted work still on disk"
 note=$(cog status --json | jq -r '.[] | select(.name == "tk-2") | .note')
 has "uncommitted work is here" "$note" "the kept worker says why"
 cog close tk-2 > /dev/null
@@ -624,23 +641,108 @@ for w in zeta eta theta; do
   rc cog wait --for 30s "$w"
   has "$w DONE" "$out" "$w reports"
 done
-pr cogitor/zeta 21 MERGED false '[]' "$(git rev-parse cogitor/zeta)"
-pr cogitor/eta 22 MERGED false '[]' "$(git rev-parse cogitor/eta~1)"
-pr cogitor/theta 23 MERGED false '[]' "$(git rev-parse cogitor/theta)"
+pr trantor/zeta 21 MERGED false '[]' "$(git rev-parse trantor/zeta)"
+pr trantor/eta 22 MERGED false '[]' "$(git rev-parse trantor/eta~1)"
+pr trantor/theta 23 MERGED false '[]' "$(git rev-parse trantor/theta)"
 await zeta status closed "a merged pull request closes its worker"
 await eta status closed "a merged pull request with an extra local commit closes its worker"
-[ ! -e .cogitor/worktrees/zeta ] || fail "a merged worker's worktree goes"
-git show-ref -q --verify refs/heads/cogitor/zeta && fail "a branch merged at its tip is deleted"
-git show-ref -q --verify refs/heads/cogitor/eta || fail "a branch with an extra commit stays"
-kept="branch cogitor/eta kept (unmerged: 1 commit(s) not in merged pull request #22)"
-for _ in $(seq 20); do grep -qF "$kept" "$COGITOR_HOME/daemon.log" && break; sleep 0.25; done
-has "$kept" "$(cat "$COGITOR_HOME/daemon.log")" "close-out says how many commits are unmerged"
+[ ! -e .trantor/worktrees/zeta ] || fail "a merged worker's worktree goes"
+git show-ref -q --verify refs/heads/trantor/zeta && fail "a branch merged at its tip is deleted"
+git show-ref -q --verify refs/heads/trantor/eta || fail "a branch with an extra commit stays"
+kept="branch trantor/eta kept (unmerged: 1 commit(s) not in merged pull request #22)"
+for _ in $(seq 20); do grep -qF "$kept" "$TRANTOR_HOME/daemon.log" && break; sleep 0.25; done
+has "$kept" "$(cat "$TRANTOR_HOME/daemon.log")" "close-out says how many commits are unmerged"
 await theta note "pull request #23 is merged, but uncommitted work is here" "the dirty worker says why"
 [ "$(wstatus theta)" != closed ] || fail "a merged worker with uncommitted work stays"
-[ -f .cogitor/worktrees/theta/wip.txt ] || fail "uncommitted work still on disk"
-git show-ref -q --verify refs/heads/cogitor/theta || fail "the dirty worker's branch stays"
+[ -f .trantor/worktrees/theta/wip.txt ] || fail "uncommitted work still on disk"
+git show-ref -q --verify refs/heads/trantor/theta || fail "the dirty worker's branch stays"
 cog close theta > /dev/null
 ok "close-out on a merged pull request"
+
+# a project from before the rename: .cogitor/ becomes .trantor/ once no worker runs in it
+OLDREPO="$T/oldrepo"
+git init -q -b main "$OLDREPO"
+cd "$OLDREPO"
+git commit -q --allow-empty -m init
+OLDREPO=$(pwd -P)
+cog init > /dev/null
+echo "TASK: commit" | cog spawn old1 --worktree --command "$T/agent" \
+  --env "AGENT_WORK=echo 1 > f.txt && git add f.txt && git commit -q -m old1" > /dev/null
+rc cog wait --for 30s old1
+has "old1 DONE" "$out" "old1 reports"
+cog close --keep old1 > /dev/null
+echo "TASK: stay" | cog spawn old2 --command "sleep 600" > /dev/null
+echo "Carried over." >> .trantor/ledger.md
+# turn it into what cogitor left: its directory, its branch prefix, its recorded paths
+git -C .trantor/worktrees/old1 branch -m cogitor/old1
+mv .trantor .cogitor
+git worktree repair .cogitor/worktrees/old1 > /dev/null 2>&1 || fail "fixture: git worktree repair"
+db "UPDATE workers SET cwd = replace(cwd, '/.trantor/', '/.cogitor/'), branch = 'cogitor/old1' WHERE name = 'old1'"
+git branch cogitor/stray
+rc cog init
+[ "$code" = 1 ] || fail "init refuses to move the directory while a worker runs" "$out"
+has "while worker(s) old2 still run in it" "$out" "the refusal names the open worker"
+has "trantor close old2" "$out" "the refusal says how to go on"
+{ [ -d .cogitor ] && [ ! -e .trantor ]; } || fail "a refused move changes nothing"
+printf 'STATUS: DONE\nSUMMARY: old path\n' > .cogitor/workers/old2/report.md
+rc cog wait --for 30s old2
+has "old2 DONE $OLDREPO/.cogitor/workers/old2/report.md" "$out" "an open worker still reports in the old directory"
+ok "project move refused while a worker runs"
+
+cog close old2 > /dev/null
+rc cog init
+[ "$code" = 0 ] || fail "init moves the directory once every worker is closed" "$out"
+has "moved $OLDREPO/.cogitor to $OLDREPO/.trantor and repaired 1 worktree(s)" "$out" "init says what it moved"
+[ ! -e .cogitor ] || fail "the old directory is gone"
+has "Carried over." "$(cat .trantor/ledger.md)" "the ledger came along"
+[ -f .trantor/workers/old1/report.md ] || fail "the closed worker's state came along"
+git -C .trantor/worktrees/old1 status > /dev/null || fail "the worktree works in its new place"
+[ "$(git -C .trantor/worktrees/old1 branch --show-current)" = cogitor/old1 ] || fail "the worktree keeps its branch"
+case "$(git worktree list --porcelain)" in *prunable*|*.cogitor*) fail "git still records the old path" "$(git worktree list --porcelain)" ;; esac
+[ "$(wfield old1 cwd)" = "$OLDREPO/.trantor/worktrees/old1" ] || fail "the worker's recorded path moved" "$(wfield old1 cwd)"
+ok "project directory moved"
+
+# cleanup still owns the branches cogitor made
+git merge -q cogitor/old1
+out=$(cog clean)
+has "deleted" "$(printf '%s\n' "$out" | grep 'branch cogitor/old1')" "clean deletes a merged cogitor/ branch"
+git show-ref -q --verify refs/heads/cogitor/old1 && fail "the merged cogitor/ branch is still there"
+[ ! -e .trantor/worktrees/old1 ] || fail "the clean worktree went to the Trash"
+has "no worker record owns it" "$(printf '%s\n' "$out" | grep 'branch cogitor/stray')" "clean lists a cogitor/ branch nobody owns"
+ok "cogitor/ branches"
+
+# a state directory from before the rename moves over by hand, never while its daemon runs
+cd "$T"
+OLD="$T/state-old"
+NEW="$T/state-new"
+old() { TRANTOR_HOME="$OLD" cog "$@"; }
+carried() { TRANTOR_HOME="$NEW" TRANTOR_MIGRATE_FROM="$OLD" cog "$@"; }
+old config worker.effort xhigh > /dev/null
+for _ in $(seq 20); do old daemon status | grep -q pid && break; old config worker.effort > /dev/null; sleep 0.25; done
+has "pid" "$(old daemon status)" "the old state has a running daemon"
+rc carried config worker.effort
+[ "$code" = 1 ] || fail "the move refuses while the old daemon runs" "$out"
+has 'run `cogitor daemon stop` first' "$out" "the refusal says to stop the old daemon"
+{ [ -d "$OLD" ] && [ ! -e "$NEW" ]; } || fail "a refused move changes nothing"
+ok "state move refused while the old daemon runs"
+
+old daemon stop > /dev/null
+for _ in $(seq 20); do old daemon status | grep -q pid || break; sleep 0.25; done
+for f in "$OLD"/trantor.db*; do mv "$f" "$OLD/cogitor.db${f#"$OLD/trantor.db"}"; done
+mkdir "$NEW"
+rc carried config worker.effort
+[ "$code" = 0 ] || fail "the move runs once the old daemon stopped" "$out"
+has "moved the state in $OLD to $NEW" "$out" "the move says what it moved"
+has "xhigh" "$out" "the settings came along"
+[ ! -e "$OLD" ] || fail "the old state directory is gone"
+{ [ -f "$NEW/trantor.db" ] && [ ! -e "$NEW/cogitor.db" ]; } || fail "the database has its new name" "$(ls "$NEW")"
+TRANTOR_HOME="$NEW" cog daemon stop > /dev/null
+mkdir "$OLD"
+touch "$OLD/stray"
+rc carried status --all
+[ "$code" = 1 ] || fail "the move refuses a state directory that already holds state" "$out"
+has "already holds state" "$out" "the refusal says why"
+ok "state directory moved"
 
 echo
 echo "e2e passed: $pass checks"

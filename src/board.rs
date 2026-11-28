@@ -518,7 +518,7 @@ impl Board {
         let Some((what, url)) = pick else {
             return;
         };
-        let opener = env::var("COGITOR_OPENER").unwrap_or_else(|_| {
+        let opener = env::var("TRANTOR_OPENER").unwrap_or_else(|_| {
             if which("open").is_some() { "open" } else { "xdg-open" }.into()
         });
         self.run(format!("opened {what}"), Some(opener), vec![url]);
@@ -613,7 +613,7 @@ impl Board {
         let mut at = 0;
         if self.workers.is_empty() {
             lines.push(Line::styled(
-                "  no workers yet; start one with: cogitor spawn ID --spec FILE",
+                "  no workers yet; start one with: trantor spawn ID --spec FILE",
                 DIM,
             ));
             return (Vec::new(), lines, at);
@@ -701,7 +701,7 @@ impl Board {
         let mut at = 0;
         if self.issues.is_empty() {
             lines.push(Line::styled(
-                "  no issues yet; connect a tracker with: cogitor tracker add, then cogitor link KEY",
+                "  no issues yet; connect a tracker with: trantor tracker add, then trantor link KEY",
                 DIM,
             ));
             return (Vec::new(), lines, at);
@@ -970,7 +970,7 @@ impl Board {
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" cogitor   ", BOLD),
+                Span::styled(" trantor   ", BOLD),
                 tab(View::Workers, "1 Workers"),
                 Span::raw("   "),
                 tab(View::Issues, "2 Issues"),

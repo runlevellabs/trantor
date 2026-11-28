@@ -149,7 +149,7 @@ fn valid_env_key(k: &str) -> bool {
 pub fn env_list(store: &Store, project: &Project) -> Result<()> {
     let vars = store.env_defaults(project.id)?;
     if vars.is_empty() {
-        println!("no environment defaults; set one with: cogitor env set KEY=VALUE");
+        println!("no environment defaults; set one with: trantor env set KEY=VALUE");
     }
     for (k, v) in vars {
         println!("{k}={v}");
@@ -206,7 +206,11 @@ fn extra_protocol() -> String {
     let dir = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".config"));
-    match fs::read_to_string(dir.join("cogitor/protocol.md")) {
+    let mut path = dir.join("trantor/protocol.md");
+    if !path.exists() {
+        path = dir.join("cogitor/protocol.md");
+    }
+    match fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => format!("{}\n", text.trim_end()),
         _ => String::new(),
     }
@@ -233,7 +237,7 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
     };
     if let Some(w) = store.worker(project.id, id)? {
         bail!(
-            "worker {id} already exists (status: {}); pick a new ID or use: cogitor tell {id}",
+            "worker {id} already exists (status: {}); pick a new ID or use: trantor tell {id}",
             w.status
         );
     }
@@ -276,7 +280,7 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
 
     let mut branch = String::new();
     if o.worktree {
-        branch = o.branch.clone().unwrap_or_else(|| format!("cogitor/{id}"));
+        branch = o.branch.clone().unwrap_or_else(|| format!("trantor/{id}"));
         fs::create_dir_all(project.dir().join("worktrees"))?;
         let path = cwd.to_string_lossy();
         let head = format!("refs/heads/{branch}");
@@ -309,13 +313,13 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
 
     let mut env = user_env.clone();
     env.extend(inherited_env());
-    env.push(("COGITOR_WORKER".into(), id.to_string()));
+    env.push(("TRANTOR_WORKER".into(), id.to_string()));
     env.push((
-        "COGITOR_PROJECT".into(),
+        "TRANTOR_PROJECT".into(),
         project.root.to_string_lossy().into_owned(),
     ));
-    env.push(("COGITOR_SPEC".into(), spec.to_string_lossy().into_owned()));
-    env.push(("COGITOR_REPORT".into(), report.to_string_lossy().into_owned()));
+    env.push(("TRANTOR_SPEC".into(), spec.to_string_lossy().into_owned()));
+    env.push(("TRANTOR_REPORT".into(), report.to_string_lossy().into_owned()));
 
     let backend = mux::get(backend_name)?;
     let pane = backend.spawn(&Spawn {
@@ -522,8 +526,8 @@ pub fn init(store: &Store, project: &Project) -> Result<()> {
 // A pane starts from the login environment, not from this process, so a
 // state directory chosen here has to be handed on by name.
 fn inherited_env() -> Vec<(String, String)> {
-    env::var("COGITOR_HOME")
-        .map(|home| vec![("COGITOR_HOME".to_string(), home)])
+    env::var("TRANTOR_HOME")
+        .map(|home| vec![("TRANTOR_HOME".to_string(), home)])
         .unwrap_or_default()
 }
 
@@ -532,7 +536,7 @@ pub fn up() -> Result<()> {
     let here = mux::current_pane()?;
     let exe = env::current_exe()?.to_string_lossy().into_owned();
     let mut vars = inherited_env();
-    vars.extend(env::var("COGITOR_OPENER").map(|o| ("COGITOR_OPENER".to_string(), o)));
+    vars.extend(env::var("TRANTOR_OPENER").map(|o| ("TRANTOR_OPENER".to_string(), o)));
     let pane = mux::get(backend)?.spawn(&Spawn {
         session: &session,
         label: "board",

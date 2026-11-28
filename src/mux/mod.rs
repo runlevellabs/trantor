@@ -60,13 +60,13 @@ pub fn get(name: &str) -> Result<Box<dyn Backend>> {
 pub fn current_pane() -> Result<String> {
     match env::var("REX_BLOCK") {
         Ok(pane) if !pane.is_empty() => Ok(pane),
-        _ => bail!("cannot tell which pane this is: run cogitor inside a Rex pane"),
+        _ => bail!("cannot tell which pane this is: run trantor inside a Rex pane"),
     }
 }
 
 pub fn current() -> Result<(&'static str, String)> {
     match env::var("REX_SESSION") {
         Ok(session) if !session.is_empty() => Ok(("rex", session)),
-        _ => bail!("no terminal backend found: run cogitor inside a Rex pane or pass --session"),
+        _ => bail!("no terminal backend found: run trantor inside a Rex pane or pass --session"),
     }
 }

@@ -72,9 +72,9 @@ pub fn launch(r: &Request) -> Result<Launch> {
         "claude" => {
             need("claude")?;
             let m = model
-                .get_or_insert_with(|| env::var("COGITOR_CLAUDE_MODEL").unwrap_or(CLAUDE_MODEL.into()));
+                .get_or_insert_with(|| env::var("TRANTOR_CLAUDE_MODEL").unwrap_or(CLAUDE_MODEL.into()));
             let e = effort.get_or_insert_with(|| CLAUDE_EFFORT.into());
-            let permission = permission(r, "COGITOR_CLAUDE_PERMISSION", "auto");
+            let permission = permission(r, "TRANTOR_CLAUDE_PERMISSION", "auto");
             push(&["claude", "--model", m, "--effort", e]);
             push(&["--permission-mode", &permission, "-n", r.name]);
             push(&["--settings", &r.hooks.to_string_lossy()]);
@@ -100,7 +100,7 @@ pub fn launch(r: &Request) -> Result<Launch> {
             push(&[&prompt]);
         }
         _ if which("agy").is_some() => {
-            let permission = permission(r, "COGITOR_GEMINI_PERMISSION", "auto");
+            let permission = permission(r, "TRANTOR_GEMINI_PERMISSION", "auto");
             push(&["agy"]);
             if let Some(m) = &model {
                 push(&["--model", m]);
@@ -116,7 +116,7 @@ pub fn launch(r: &Request) -> Result<Launch> {
         }
         _ => {
             need("gemini")?;
-            let permission = permission(r, "COGITOR_GEMINI_PERMISSION", "auto_edit");
+            let permission = permission(r, "TRANTOR_GEMINI_PERMISSION", "auto_edit");
             if let Some(e) = effort.take() {
                 eprintln!("note: the gemini CLI has no effort flag; ignoring effort {e}");
             }

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::git::git;
 use crate::store::{Store, Worker};
@@ -43,7 +43,70 @@ impl Project {
     }
 
     pub fn dir(&self) -> PathBuf {
-        self.root.join(".cogitor")
+        let dir = self.root.join(".trantor");
+        // Until carry_over() can move it, the directory from before the rename
+        // stays in use: open workers still read and write there.
+        let old = self.root.join(".cogitor");
+        if !dir.exists() && old.is_dir() {
+            return old;
+        }
+        dir
+    }
+
+    // Before trantor this tool was cogitor, which kept this directory as .cogitor.
+    pub fn carry_over(&self, store: &Store) -> Result<()> {
+        let old = self.root.join(".cogitor");
+        let new = self.root.join(".trantor");
+        if new.exists() || !old.is_dir() {
+            return Ok(());
+        }
+        let open: Vec<String> = store
+            .workers(Some(self.id))?
+            .into_iter()
+            .filter(|w| w.status != "closed")
+            .map(|w| w.name)
+            .collect();
+        if !open.is_empty() {
+            bail!(
+                "cannot move {} to {} while worker(s) {} still run in it; close them first with: \
+                 trantor close {}",
+                old.display(),
+                new.display(),
+                open.join(", "),
+                open.join(" ")
+            );
+        }
+        fs::rename(&old, &new)
+            .with_context(|| format!("could not move {} to {}", old.display(), new.display()))?;
+        store.move_cwd(self.id, &old.to_string_lossy(), &new.to_string_lossy())?;
+        let worktrees: Vec<String> = fs::read_dir(new.join("worktrees"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join(".git").is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if !worktrees.is_empty() {
+            let mut args = vec!["worktree", "repair"];
+            args.extend(worktrees.iter().map(String::as_str));
+            git(&self.root, &args).with_context(|| {
+                format!(
+                    "moved {} to {}, but its worktrees still point at the old path; run: git -C {} {}",
+                    old.display(),
+                    new.display(),
+                    self.root.display(),
+                    args.join(" ")
+                )
+            })?;
+        }
+        eprintln!(
+            "trantor: moved {} to {} and repaired {} worktree(s)",
+            old.display(),
+            new.display(),
+            worktrees.len()
+        );
+        Ok(())
     }
 
     pub fn ledger(&self) -> PathBuf {
@@ -109,6 +172,7 @@ pub fn open(store: &Store, cwd: &Path) -> Result<Project> {
         name: row.name,
         session: row.session,
     };
+    project.carry_over(store)?;
     project.ensure_state()?;
     Ok(project)
 }

@@ -10,7 +10,7 @@ use crate::worker;
 // Called by the agent CLI's own hooks inside a worker's pane. It must stay
 // silent and fast: anything it prints lands in the agent's context.
 pub fn run() -> Result<()> {
-    let (Ok(root), Ok(name)) = (env::var("COGITOR_PROJECT"), env::var("COGITOR_WORKER")) else {
+    let (Ok(root), Ok(name)) = (env::var("TRANTOR_PROJECT"), env::var("TRANTOR_WORKER")) else {
         return Ok(());
     };
     let mut input = String::new();
@@ -44,7 +44,7 @@ pub fn run() -> Result<()> {
                 w.id,
                 &[("activity", &"waiting"), ("note", &message)],
                 "waiting",
-                &format!("WAITING {message}; run: cogitor peek {name}"),
+                &format!("WAITING {message}; run: trantor peek {name}"),
             )
         }
         "Stop" => {
@@ -61,7 +61,7 @@ pub fn run() -> Result<()> {
                 w.id,
                 &[("activity", &"idle")],
                 "idle",
-                &format!("IDLE the worker stopped without a report; run: cogitor peek {name}"),
+                &format!("IDLE the worker stopped without a report; run: trantor peek {name}"),
             )
         }
         _ => Ok(()),

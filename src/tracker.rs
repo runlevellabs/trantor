@@ -118,7 +118,7 @@ pub fn store_secret(service: &str, account: &str, token: &str) -> Result<()> {
 }
 
 pub fn secret(service: &str, account: &str) -> Result<String> {
-    if let Ok(token) = env::var("COGITOR_TRACKER_TOKEN") {
+    if let Ok(token) = env::var("TRANTOR_TRACKER_TOKEN") {
         return Ok(token);
     }
     let mut cmd = if which("security").is_some() {
@@ -130,7 +130,7 @@ pub fn secret(service: &str, account: &str) -> Result<String> {
         c.args(["lookup", "service", service, "account", account]);
         c
     } else {
-        bail!("no keychain found; set COGITOR_TRACKER_TOKEN");
+        bail!("no keychain found; set TRANTOR_TRACKER_TOKEN");
     };
     let token = run(&mut cmd)
         .with_context(|| format!("no keychain entry for service {service}, account {account}"))?;
