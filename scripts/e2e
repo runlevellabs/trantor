@@ -577,6 +577,40 @@ rex send-key -s "$REX_SESSION" -b "$board" q
 board=
 ok "today view after close-out"
 
+# a finished group with more than three rows starts folded; enter on its heading opens it
+board=$(cog up | awk '{ print $NF }')
+sleep 1.5
+rex send-key -s "$REX_SESSION" -b "$board" 2
+sleep 0.5
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+has "Done 2" "$screen" "issues counts the done group"
+has "First ticket" "$screen" "a group of three or fewer is open"
+case "$screen" in *"▸"*) fail "a group of three or fewer never folds" "$screen" ;; esac
+jq '. + [{"key": "TK-5", "title": "Old ticket", "status": "Done", "category": "done", "kind": "Task", "description": ""},
+         {"key": "TK-6", "title": "Older ticket", "status": "Done", "category": "done", "kind": "Task", "description": ""}]' \
+  "$ISSUES" > "$T/issues.next"
+mv "$T/issues.next" "$ISSUES"
+cog sync > /dev/null
+sleep 1
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+has "▸ Done 4" "$screen" "more than three done issues fold"
+case "$screen" in *"First ticket"*|*"Old ticket"*) fail "a folded group hides its rows" "$screen" ;; esac
+rex send-key -s "$REX_SESSION" -b "$board" end
+rex send-key -s "$REX_SESSION" -b "$board" enter
+sleep 0.5
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+has "▾ Done 4" "$screen" "enter on the heading opens the group"
+has "First ticket" "$screen" "an opened group shows its rows"
+cog sync > /dev/null
+sleep 1
+has "▾ Done 4" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "an opened group stays open across a reload"
+rex send-key -s "$REX_SESSION" -b "$board" enter
+sleep 0.5
+has "▸ Done 4" "$(rex capture -s "$REX_SESSION" -b "$board" --trim)" "enter on the heading folds it again"
+rex send-key -s "$REX_SESSION" -b "$board" q
+board=
+ok "folded done group"
+
 # a merged pull request closes its worker; main never gets the commits, as
 # after a squash merge, so only the PR head proves the branch merged
 commit2="git add f.txt && git commit -q -m one && echo 2 >> f.txt && git commit -q -am two"

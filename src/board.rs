@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::process::Command;
@@ -39,6 +39,8 @@ const UP_NEXT: usize = 3;
 const DONE_LATELY: usize = 4;
 const UP_NEXT_PER_PROJECT: usize = 5;
 const CLOSED_FOR: i64 = 86400;
+const FOLD_OVER: usize = 3;
+const LISTS: [View; 3] = [View::Workers, View::Issues, View::Today];
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 
@@ -54,12 +56,18 @@ enum Mode {
     Edit(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum View {
     Workers,
     Issues,
     Today,
     Settings,
+}
+
+#[derive(Clone, PartialEq)]
+enum At {
+    Row(String),
+    Group(usize),
 }
 
 #[derive(Clone)]
@@ -87,9 +95,8 @@ struct Board {
     issues: Vec<IssueRow>,
     today: Vec<TodayRow>,
     day: String,
-    worker_at: Option<i64>,
-    issue_at: Option<String>,
-    today_at: Option<String>,
+    at: HashMap<View, At>,
+    open: HashSet<(View, usize)>,
     settings: Vec<Option<String>>,
     setting_at: usize,
     show_closed: bool,
@@ -115,6 +122,15 @@ fn issue_group(i: &IssueRow) -> usize {
         "doing" => 0,
         "done" => 2,
         _ => 1,
+    }
+}
+
+fn finished(view: View) -> &'static [usize] {
+    match view {
+        View::Workers => &[2, 3],
+        View::Issues => &[2],
+        View::Today => &[DONE_LATELY],
+        View::Settings => &[],
     }
 }
 
@@ -206,6 +222,10 @@ fn clip(s: &str, width: usize) -> String {
     out
 }
 
+fn rule(width: usize) -> Line<'static> {
+    Line::styled(format!("  {}", "─".repeat(width.saturating_sub(2))), DIM)
+}
+
 fn issue_id(i: &IssueRow) -> String {
     format!("{}:{}", i.tracker_id, i.issue.key)
 }
@@ -227,6 +247,7 @@ fn keep<T, K: PartialEq>(old: &[T], new: &[T], at: &Option<K>, id: impl Fn(&T) -
 impl Board {
     fn reload(&mut self) -> Result<()> {
         let t = now();
+        let before = LISTS.map(|v| self.nav(v));
         self.everyone = self.store.workers(None)?;
         let mut workers: Vec<Worker> = self
             .everyone
@@ -237,23 +258,88 @@ impl Board {
             .cloned()
             .collect();
         workers.sort_by_key(|w| (worker_group(w), -w.updated_at));
-        self.worker_at = keep(&self.workers, &workers, &self.worker_at, |w| w.id);
         self.workers = workers;
 
         let mut issues = self.store.issues(None)?;
         issues.sort_by_key(issue_group);
-        self.issue_at = keep(&self.issues, &issues, &self.issue_at, issue_id);
         self.issues = issues;
 
         let (midnight, day) = local_day(t);
         let (yesterday, _) = local_day(midnight - 1);
-        let today = today_rows(&self.everyone, &self.issues, yesterday);
-        self.today_at = keep(&self.today, &today, &self.today_at, TodayRow::id);
-        self.today = today;
+        self.today = today_rows(&self.everyone, &self.issues, yesterday);
         self.day = day;
+        for (view, old) in LISTS.into_iter().zip(before) {
+            let at = self.home(view, self.at.get(&view).cloned());
+            match keep(&old, &self.nav(view), &at, At::clone) {
+                Some(at) => self.at.insert(view, at),
+                None => self.at.remove(&view),
+            };
+        }
         self.load_settings()?;
         self.retarget();
         Ok(())
+    }
+
+    fn rows(&self, view: View) -> Vec<(usize, String)> {
+        match view {
+            View::Workers => self.workers.iter().map(|w| (worker_group(w), w.id.to_string())).collect(),
+            View::Issues => self.issues.iter().map(|i| (issue_group(i), issue_id(i))).collect(),
+            View::Today => self.today.iter().map(|r| (r.group, r.id())).collect(),
+            View::Settings => Vec::new(),
+        }
+    }
+
+    // None for a group that never folds, else whether it is open.
+    fn fold(&self, view: View, group: usize, size: usize) -> Option<bool> {
+        (size > FOLD_OVER && finished(view).contains(&group))
+            .then(|| self.open.contains(&(view, group)))
+    }
+
+    fn nav(&self, view: View) -> Vec<At> {
+        let rows = self.rows(view);
+        let mut out = Vec::new();
+        let mut fold = None;
+        for (n, (g, id)) in rows.iter().enumerate() {
+            if n == 0 || rows[n - 1].0 != *g {
+                fold = self.fold(view, *g, rows.iter().filter(|r| r.0 == *g).count());
+                if fold.is_some() {
+                    out.push(At::Group(*g));
+                }
+            }
+            if fold != Some(false) {
+                out.push(At::Row(id.clone()));
+            }
+        }
+        out
+    }
+
+    fn home(&self, view: View, at: Option<At>) -> Option<At> {
+        let Some(At::Row(id)) = &at else {
+            return at;
+        };
+        let rows = self.rows(view);
+        let Some(&(g, _)) = rows.iter().find(|r| r.1 == *id) else {
+            return at;
+        };
+        let size = rows.iter().filter(|r| r.0 == g).count();
+        match self.fold(view, g, size) {
+            Some(false) => Some(At::Group(g)),
+            _ => at,
+        }
+    }
+
+    fn row_at(&self) -> Option<&str> {
+        match self.at.get(&self.view)? {
+            At::Row(id) => Some(id),
+            At::Group(_) => None,
+        }
+    }
+
+    fn group_at(&self) -> Option<usize> {
+        match self.at.get(&self.view)? {
+            At::Group(g) => Some(*g),
+            At::Row(_) => None,
+        }
     }
 
     fn load_settings(&mut self) -> Result<()> {
@@ -297,21 +383,24 @@ impl Board {
         match self.view {
             View::Workers | View::Settings => None,
             View::Issues => {
-                let at = self.issue_at.as_ref()?;
-                self.issues.iter().find(|i| issue_id(i) == *at)
+                let at = self.row_at()?;
+                self.issues.iter().find(|i| issue_id(i) == at)
             }
             View::Today => self.today_row()?.issue.as_ref(),
         }
     }
 
     fn today_row(&self) -> Option<&TodayRow> {
-        let at = self.today_at.as_ref()?;
-        self.today.iter().find(|r| r.id() == *at)
+        let at = self.row_at()?;
+        self.today.iter().find(|r| r.id() == at)
     }
 
     fn subject(&self) -> Option<&Worker> {
         match self.view {
-            View::Workers => self.workers.iter().find(|w| Some(w.id) == self.worker_at),
+            View::Workers => {
+                let id: i64 = self.row_at()?.parse().ok()?;
+                self.workers.iter().find(|w| w.id == id)
+            }
             View::Issues => worker_for(&self.everyone, self.issue()?),
             View::Today => self.today_row()?.worker.as_ref(),
             View::Settings => None,
@@ -334,33 +423,24 @@ impl Board {
     }
 
     fn step(&mut self, delta: isize) {
-        fn moved<T, K: PartialEq>(rows: &[T], at: &Option<K>, delta: isize, id: impl Fn(&T) -> K) -> Option<K> {
-            let here = rows.iter().position(|x| Some(id(x)) == *at)?;
-            let last = rows.len() as isize - 1;
-            Some(id(&rows[(here as isize + delta).clamp(0, last) as usize]))
+        if self.view == View::Settings {
+            let last = settings::ALL.len() as isize - 1;
+            self.setting_at = (self.setting_at as isize).saturating_add(delta).clamp(0, last) as usize;
         }
-        match self.view {
-            View::Workers => {
-                if let Some(next) = moved(&self.workers, &self.worker_at, delta, |w| w.id) {
-                    self.worker_at = Some(next);
-                }
-            }
-            View::Issues => {
-                if let Some(next) = moved(&self.issues, &self.issue_at, delta, issue_id) {
-                    self.issue_at = Some(next);
-                }
-            }
-            View::Today => {
-                if let Some(next) = moved(&self.today, &self.today_at, delta, TodayRow::id) {
-                    self.today_at = Some(next);
-                }
-            }
-            View::Settings => {
-                let last = settings::ALL.len() as isize - 1;
-                self.setting_at = (self.setting_at as isize).saturating_add(delta).clamp(0, last) as usize;
-            }
+        let nav = self.nav(self.view);
+        let at = self.at.get(&self.view);
+        if let Some(here) = nav.iter().position(|x| Some(x) == at) {
+            let last = nav.len() as isize - 1;
+            let next = nav[(here as isize + delta).clamp(0, last) as usize].clone();
+            self.at.insert(self.view, next);
         }
         self.retarget();
+    }
+
+    fn toggle(&mut self, group: usize) {
+        if !self.open.remove(&(self.view, group)) {
+            self.open.insert((self.view, group));
+        }
     }
 
     fn run(&mut self, label: String, program: Option<String>, args: Vec<String>) {
@@ -403,6 +483,10 @@ impl Board {
     }
 
     fn enter(&mut self) {
+        if let Some(g) = self.group_at() {
+            self.toggle(g);
+            return;
+        }
         let key = self.issue().map(|i| i.issue.key.clone());
         match (self.view, key) {
             (View::Issues, Some(key)) => {
@@ -524,7 +608,7 @@ impl Board {
         Ok(false)
     }
 
-    fn worker_lines(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+    fn worker_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
         let mut lines = Vec::new();
         let mut at = 0;
         if self.workers.is_empty() {
@@ -532,25 +616,47 @@ impl Board {
                 "  no workers yet; start one with: cogitor spawn ID --spec FILE",
                 DIM,
             ));
-            return (lines, at);
+            return (Vec::new(), lines, at);
         }
         let many = self
             .workers
             .iter()
             .any(|w| w.project_id != self.workers[0].project_id);
         let widest = |get: fn(&Worker) -> usize| self.workers.iter().map(get).max().unwrap_or(0);
-        let name_w = widest(|w| w.name.chars().count());
-        let project_w = widest(|w| w.project.chars().count());
-        let model_w = widest(|w| w.model.chars().count());
+        let name_w = widest(|w| w.name.chars().count()).max(4);
+        let project_w = widest(|w| w.project.chars().count()).max(7);
+        let state_w = widest(|w| w.state().chars().count()).max(5);
+        let model_w = widest(|w| w.model.chars().count()).max(5);
         let pr_w = widest(|w| w.pr().chars().count());
+        let pr_w = if pr_w > 0 { pr_w.max(2) } else { 0 };
+        let mut header = String::from("  ");
+        if many {
+            header += &format!("{:<project_w$}  ", "PROJECT");
+        }
+        header += &format!(
+            "{:<name_w$}  {:<state_w$}  {:>4}  {:<5}  {:<model_w$}  ",
+            "NAME", "STATE", "AGE", "ROUND", "MODEL"
+        );
+        if pr_w > 0 {
+            header += &format!("{:<pr_w$}  ", "PR");
+        }
+        header += "NOTE";
+        let here: Option<i64> = self.row_at().and_then(|id| id.parse().ok());
         let t = now();
+        let mut show = true;
         for (i, w) in self.workers.iter().enumerate() {
             let g = worker_group(w);
             if i == 0 || worker_group(&self.workers[i - 1]) != g {
                 let n = self.workers.iter().filter(|o| worker_group(o) == g).count();
-                heading(&mut lines, WORKER_GROUPS[g], n);
+                if !lines.is_empty() {
+                    lines.push(Line::raw(""));
+                }
+                show = self.heading(&mut lines, &mut at, g, WORKER_GROUPS[g], n);
             }
-            let on = Some(w.id) == self.worker_at;
+            if !show {
+                continue;
+            }
+            let on = here == Some(w.id);
             if on {
                 at = lines.len();
             }
@@ -564,14 +670,14 @@ impl Board {
                 if on { BOLD } else { Style::new() },
             ));
             spans.push(Span::styled(
-                format!("{state:<9} "),
+                format!("{state:<state_w$}  "),
                 Style::new().fg(color(&state)),
             ));
             spans.push(Span::styled(
                 format!(
-                    "{:>4}  r{:<2} {:<model_w$}  ",
+                    "{:>4}  {:<5}  {:<model_w$}  ",
                     age(t - w.updated_at),
-                    w.round,
+                    format!("r{}", w.round),
                     w.model
                 ),
                 DIM,
@@ -587,10 +693,10 @@ impl Board {
             spans.push(Span::raw(clip(&w.note, width.saturating_sub(used + 1))));
             lines.push(Line::from(spans));
         }
-        (lines, at)
+        (vec![Line::styled(header, DIM), rule(width)], lines, at)
     }
 
-    fn issue_lines(&self, width: usize) -> (Option<Line<'static>>, Vec<Line<'static>>, usize) {
+    fn issue_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
         let mut lines = Vec::new();
         let mut at = 0;
         if self.issues.is_empty() {
@@ -598,7 +704,7 @@ impl Board {
                 "  no issues yet; connect a tracker with: cogitor tracker add, then cogitor link KEY",
                 DIM,
             ));
-            return (None, lines, at);
+            return (Vec::new(), lines, at);
         }
         let widest = |get: fn(&IssueRow) -> usize| self.issues.iter().map(get).max().unwrap_or(0);
         let key_w = widest(|i| i.issue.key.chars().count()).max(3);
@@ -621,11 +727,18 @@ impl Board {
             .filter_map(|i| open(i).map(|w| w.pr().chars().count()))
             .max()
             .unwrap_or(0);
-        let pr_col = if pr_w > 0 { pr_w + 2 } else { 0 };
-        let room = width.saturating_sub(key_w + 14 + pr_col + middle("", "").chars().count());
+        let pr_col = if pr_w > 0 { pr_w.max(2) + 2 } else { 0 };
+        let worker_w = self
+            .issues
+            .iter()
+            .filter_map(|i| open(i).map(|w| w.state().chars().count()))
+            .max()
+            .unwrap_or(0)
+            .max(6);
+        let room = width.saturating_sub(key_w + worker_w + pr_col + 5 + middle("", "").chars().count());
         let header = Line::styled(
             format!(
-                "  {:<key_w$}  {:<room$}{}{:<9}{}",
+                "  {:<key_w$}  {:<room$}{}{:<worker_w$}{}",
                 "KEY",
                 "TITLE",
                 middle("STATUS", "PROJECT"),
@@ -634,13 +747,21 @@ impl Board {
             ),
             DIM,
         );
+        let here = self.row_at();
+        let mut show = true;
         for (n, i) in self.issues.iter().enumerate() {
             let g = issue_group(i);
             if n == 0 || issue_group(&self.issues[n - 1]) != g {
                 let count = self.issues.iter().filter(|o| issue_group(o) == g).count();
-                heading(&mut lines, ISSUE_GROUPS[g], count);
+                if !lines.is_empty() {
+                    lines.push(Line::raw(""));
+                }
+                show = self.heading(&mut lines, &mut at, g, ISSUE_GROUPS[g], count);
             }
-            let on = Some(issue_id(i)) == self.issue_at;
+            if !show {
+                continue;
+            }
+            let on = here == Some(issue_id(i).as_str());
             if on {
                 at = lines.len();
             }
@@ -654,19 +775,19 @@ impl Board {
                     if on { BOLD } else { Style::new() },
                 ),
                 Span::styled(middle(&i.issue.status, &i.project), DIM),
-                Span::styled(format!("{worker:<9}"), Style::new().fg(color(&worker))),
+                Span::styled(format!("{worker:<worker_w$}"), Style::new().fg(color(&worker))),
             ];
             if pr_w > 0 {
                 spans.push(Span::styled(format!("  {pr}"), Style::new().fg(pr_color(&pr))));
             }
             lines.push(Line::from(spans));
         }
-        (Some(header), lines, at)
+        (vec![header, rule(width)], lines, at)
     }
 
-    fn today_lines(&self, width: usize) -> (Option<Line<'static>>, Vec<Line<'static>>, usize) {
+    fn today_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
         let count = |g: usize| self.today.iter().filter(|r| r.group == g).count();
-        let header = Line::from(vec![
+        let mut header = Line::from(vec![
             Span::styled(format!("  {}   ", self.day), BOLD),
             Span::styled(
                 format!(
@@ -680,6 +801,8 @@ impl Board {
                 DIM,
             ),
         ]);
+        let fill = "─".repeat(width.saturating_sub(header.width() + 1));
+        header.spans.push(Span::styled(format!(" {fill}"), DIM));
         let label = |r: &TodayRow| match (&r.issue, &r.worker) {
             (Some(i), _) => i.issue.key.clone(),
             (None, Some(w)) => w.name.clone(),
@@ -697,17 +820,22 @@ impl Board {
         let pr = |r: &TodayRow| r.worker.as_ref().map(Worker::pr).unwrap_or_default();
         let pr_w = self.today.iter().map(|r| pr(r).chars().count()).max().unwrap_or(0);
         let pr_col = if pr_w > 0 { pr_w + 2 } else { 0 };
-        let room = width.saturating_sub(label_w + project_w + pr_col + 24);
+        let state = |r: &TodayRow| match &r.worker {
+            Some(w) => w.state(),
+            None => r.issue.as_ref().map(|i| i.issue.status.clone()).unwrap_or_default(),
+        };
+        let state_w = self.today.iter().map(|r| state(r).chars().count().min(12)).max().unwrap_or(0);
+        let room = width.saturating_sub(label_w + project_w + pr_col + state_w + 13);
         let t = now();
+        let here = self.row_at();
         let mut lines = Vec::new();
         let mut at = 0;
         for (g, name) in TODAY_GROUPS.iter().enumerate() {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {name}"), BOLD),
-                Span::styled(format!(" {}", count(g)), DIM),
-            ]));
+            if !self.heading(&mut lines, &mut at, g, name, count(g)) {
+                continue;
+            }
             for r in self.today.iter().filter(|r| r.group == g) {
-                let on = Some(r.id()) == self.today_at;
+                let on = here == Some(r.id().as_str());
                 if on {
                     at = lines.len();
                 }
@@ -716,9 +844,10 @@ impl Board {
                     (None, Some(w)) => w.note.as_str(),
                     (None, None) => "",
                 };
-                let (state, style) = match &r.worker {
-                    Some(w) => (w.state(), Style::new().fg(color(&w.state()))),
-                    None => (r.issue.as_ref().map(|i| i.issue.status.clone()).unwrap_or_default(), DIM),
+                let state = state(r);
+                let style = match &r.worker {
+                    Some(_) => Style::new().fg(color(&state)),
+                    None => DIM,
                 };
                 let since = match (&r.worker, &r.issue) {
                     (Some(w), _) => age(t - w.updated_at),
@@ -732,7 +861,7 @@ impl Board {
                         format!("{:<room$}", clip(title, room)),
                         if on { BOLD } else { Style::new() },
                     ),
-                    Span::styled(format!("  {:<12} ", clip(&state, 12)), style),
+                    Span::styled(format!("  {:<state_w$}  ", clip(&state, 12)), style),
                     Span::styled(format!("{since:>4}"), DIM),
                 ];
                 if pr_w > 0 {
@@ -748,10 +877,49 @@ impl Board {
                 lines.push(Line::from(spans));
             }
         }
-        (Some(header), lines, at)
+        (vec![header], lines, at)
     }
 
-    fn settings_lines(&self) -> (Option<Line<'static>>, Vec<Line<'static>>, usize) {
+    fn heading(&self, lines: &mut Vec<Line<'static>>, at: &mut usize, group: usize, name: &str, count: usize) -> bool {
+        let fold = self.fold(self.view, group, count);
+        let on = self.group_at() == Some(group);
+        if on {
+            *at = lines.len();
+        }
+        let mark = match fold {
+            Some(true) => "▾ ",
+            Some(false) => "▸ ",
+            None => "",
+        };
+        lines.push(Line::from(vec![
+            Span::raw(if on { "› " } else { "  " }),
+            Span::styled(mark, DIM),
+            Span::styled(name.to_string(), BOLD),
+            Span::styled(format!(" {count}"), DIM),
+        ]));
+        fold != Some(false)
+    }
+
+    fn hints(&self, text: &'static str) -> Vec<Span<'static>> {
+        let fold = self.group_at().map(|g| self.open.contains(&(self.view, g)));
+        let mut spans = vec![Span::raw(" ")];
+        for (n, hint) in text.trim().split(" · ").enumerate() {
+            let (key, what) = hint.split_once(' ').unwrap_or((hint, ""));
+            let what = match (key, fold) {
+                ("enter", Some(true)) => "fold",
+                ("enter", Some(false)) => "open",
+                _ => what,
+            };
+            if n > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::raw(key));
+            spans.push(Span::styled(format!(" {what}"), DIM));
+        }
+        spans
+    }
+
+    fn settings_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
         let label_w = settings::ALL.iter().map(|s| s.label.len()).max().unwrap_or(0);
         let shown: Vec<String> = settings::ALL
             .iter()
@@ -785,7 +953,7 @@ impl Board {
                 Span::styled(format!("{choices:<choices_w$}  {}", s.key), DIM),
             ]));
         }
-        (Some(header), lines, self.setting_at)
+        (vec![header, rule(width)], lines, self.setting_at)
     }
 
     fn draw(&self, f: &mut Frame) {
@@ -810,7 +978,8 @@ impl Board {
                 tab(View::Today, "3 Today"),
                 Span::raw("   "),
                 tab(View::Settings, "4 Settings"),
-            ])),
+            ]))
+            .block(Block::new().borders(Borders::BOTTOM).border_style(DIM)),
             head,
         );
         let count = |g: usize| self.workers.iter().filter(|w| worker_group(w) == g).count();
@@ -835,23 +1004,17 @@ impl Board {
         );
 
         let (header, lines, at) = match self.view {
-            View::Workers => {
-                let (lines, at) = self.worker_lines(list.width as usize);
-                (None, lines, at)
-            }
+            View::Workers => self.worker_lines(list.width as usize),
             View::Issues => self.issue_lines(list.width as usize),
             View::Today => self.today_lines(list.width as usize),
-            View::Settings => self.settings_lines(),
+            View::Settings => self.settings_lines(list.width as usize),
         };
-        let list = match header {
-            Some(header) => {
-                let [top, rest] =
-                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(list);
-                f.render_widget(Paragraph::new(header), top);
-                rest
-            }
-            None => list,
-        };
+        let [top, list] = Layout::vertical([
+            Constraint::Length(header.len() as u16),
+            Constraint::Min(1),
+        ])
+        .areas(list);
+        f.render_widget(Paragraph::new(header), top);
         let scroll = (at + 2).saturating_sub(list.height as usize);
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), list);
 
@@ -859,18 +1022,18 @@ impl Board {
 
         let name = self.subject().map(|w| w.name.as_str()).unwrap_or_default();
         let footer = match (&self.mode, self.view) {
-            (Mode::Normal, view) => Line::from(vec![
-                Span::raw(if self.flash.is_empty() { String::new() } else { format!(" {} ·", self.flash) }),
-                Span::styled(
+            (Mode::Normal, view) => {
+                let mut spans = vec![Span::raw(if self.flash.is_empty() { String::new() } else { format!(" {} ·", self.flash) })];
+                spans.extend(self.hints(
                     match view {
                         View::Workers => " enter focus · t tell · x close · a closed · tab issues · q quit",
                         View::Issues => " enter start/focus · o open · s sync · t tell · x close · tab today · q quit",
                         View::Today => " enter focus/start · o open · t tell · x close · tab settings · q quit",
                         View::Settings => " ←/→ change · enter next/edit · tab workers · q quit",
                     },
-                    DIM,
-                ),
-            ]),
+                ));
+                Line::from(spans)
+            }
             (Mode::Tell(text), _) => Line::from(vec![
                 Span::styled(format!(" tell {name} › "), BOLD),
                 Span::raw(format!("{text}█")),
@@ -913,16 +1076,6 @@ impl Board {
             .collect();
         f.render_widget(Paragraph::new(tail).block(block), area);
     }
-}
-
-fn heading(lines: &mut Vec<Line<'static>>, name: &'static str, count: usize) {
-    if !lines.is_empty() {
-        lines.push(Line::raw(""));
-    }
-    lines.push(Line::from(vec![
-        Span::styled(format!("  {name}"), BOLD),
-        Span::styled(format!(" {count}"), DIM),
-    ]));
 }
 
 fn watch(target: Arc<Mutex<Option<Worker>>>, tx: Sender<Msg>) {
@@ -1005,9 +1158,8 @@ pub fn run() -> Result<()> {
         issues: Vec::new(),
         today: Vec::new(),
         day: String::new(),
-        worker_at: None,
-        issue_at: None,
-        today_at: None,
+        at: HashMap::new(),
+        open: HashSet::new(),
         settings: Vec::new(),
         setting_at: 0,
         show_closed: false,
