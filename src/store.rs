@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -100,6 +102,14 @@ const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provide
 pub fn home() -> PathBuf {
     if let Some(dir) = env::var_os("COGITOR_HOME") {
         return dir.into();
+    }
+    // A debug build is a build under development, often by a worker that
+    // cogitor itself started. It must never open, migrate or close the live
+    // state, so it gets a throwaway directory of its own per checkout.
+    if cfg!(debug_assertions) {
+        let mut hasher = DefaultHasher::new();
+        env::current_exe().unwrap_or_default().hash(&mut hasher);
+        return env::temp_dir().join(format!("cogitor-dev-{:08x}", hasher.finish() as u32));
     }
     if let Some(dir) = env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(dir).join("cogitor");

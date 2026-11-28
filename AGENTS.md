@@ -26,7 +26,7 @@ Linear, and finished work cleans up after itself.
 5. **Never destroy work.** Removal goes to the Trash, never `rm`. A worktree
    with uncommitted changes and a branch with unmerged commits always stay.
 6. **Tasks over documents.** No ADRs and no long specs. A change starts from a
-   task in `TASKS.md` or a ticket, small enough to finish and run live.
+   ticket, small enough to finish and run live.
 
 ## Rules
 
@@ -39,7 +39,9 @@ Linear, and finished work cleans up after itself.
 - **Few dependencies.** Add one only when it removes real code.
 - **Match the layout.** One binary crate. Modules, not crates, until a module
   needs its own build.
-- Do not commit or push unless the task says so.
+- A worker on a ticket commits on its own branch, with the ticket key at the
+  start of each subject. Never push, merge or open a pull request unless the
+  task says so.
 
 ## Layout
 
@@ -71,3 +73,26 @@ worktrees and the ledger; it ignores itself in git.
 cargo build
 scripts/e2e            # inside a Rex pane; uses a throwaway repo and state
 ```
+
+`scripts/e2e` opens and closes tabs in the current Rex session. That is
+expected; leave them to it.
+
+## Cogitor builds itself
+
+Open work lives in the tracker, not in this repository: Jira project `KAN`.
+`TASKS.md` lists finished milestones only; do not edit it on a ticket branch,
+because every other ticket branch would conflict with you.
+
+You are probably a worker that the installed cogitor started, in a worktree
+under `.cogitor/worktrees/`. The live daemon, board and other workers run
+from that installed build and share one state directory. Keep your build away
+from it:
+
+- Build and test with debug builds (`cargo build`, `cargo run`). A debug build
+  keeps its state in a throwaway directory, so it cannot touch live workers.
+- Never run a release build of your branch, and never set `COGITOR_HOME` to
+  the live state directory.
+- Never run `cogitor` from `PATH` to close, tell or clean workers. That is
+  the orchestrator's job.
+- A schema change is a new entry at the end of `MIGRATIONS`. Never edit an
+  entry that has shipped.
