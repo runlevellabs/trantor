@@ -163,9 +163,10 @@ enum SkillCmd {
 
 #[derive(Subcommand)]
 enum TrackerCmd {
-    /// Add or update a tracker; a jira token is read from the keychain
+    /// Add or update a tracker; for jira, asks for the token (or reads a piped one) if the keychain has none that works
     Add {
         /// jira, or file for a JSON list of issues on disk
+        #[arg(value_parser = ["jira", "file"])]
         kind: String,
         /// The Jira site URL, or the path of the issues file
         #[arg(long, value_name = "URL")]
