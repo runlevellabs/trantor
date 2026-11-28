@@ -87,6 +87,12 @@ impl TodayRow {
     }
 }
 
+struct SettingRow {
+    project: Option<(i64, String)>,
+    setting: &'static Setting,
+    value: Option<String>,
+}
+
 struct Board {
     store: Store,
     view: View,
@@ -97,7 +103,7 @@ struct Board {
     day: String,
     at: HashMap<View, At>,
     open: HashSet<(View, usize)>,
-    settings: Vec<Option<String>>,
+    settings: Vec<SettingRow>,
     setting_at: usize,
     show_closed: bool,
     version: i64,
@@ -580,38 +586,64 @@ impl Board {
     }
 
     fn load_settings(&mut self) -> Result<()> {
-        self.settings = settings::ALL
-            .iter()
-            .map(|s| self.store.setting(s.key))
-            .collect::<Result<_>>()?;
+        let mut rows = Vec::new();
+        for s in settings::ALL {
+            rows.push(SettingRow {
+                project: None,
+                setting: s,
+                value: self.store.setting(s.key)?,
+            });
+        }
+        let mut projects: Vec<(i64, String)> = Vec::new();
+        for l in self.store.links()? {
+            if !projects.iter().any(|(id, _)| *id == l.project_id) {
+                projects.push((l.project_id, l.project));
+            }
+        }
+        projects.sort_by(|a, b| a.1.cmp(&b.1));
+        for (id, name) in projects {
+            for s in settings::PROJECT {
+                rows.push(SettingRow {
+                    project: Some((id, name.clone())),
+                    setting: s,
+                    value: self.store.project_setting(id, s.key)?,
+                });
+            }
+        }
+        self.setting_at = self.setting_at.min(rows.len().saturating_sub(1));
+        self.settings = rows;
         Ok(())
     }
 
     fn value(&self, key: &str) -> &str {
-        let Some(i) = settings::ALL.iter().position(|s| s.key == key) else {
-            return "";
-        };
-        match self.settings.get(i) {
-            Some(Some(v)) => v,
-            _ => settings::ALL[i].default,
+        match self.settings.iter().find(|r| r.project.is_none() && r.setting.key == key) {
+            Some(r) => r.value.as_deref().unwrap_or(r.setting.default),
+            None => "",
         }
     }
 
     fn change(&mut self, delta: isize, edit: bool) {
-        let i = self.setting_at;
-        let s = &settings::ALL[i];
-        match s.next(self.settings[i].as_deref(), delta) {
-            Some(v) => self.save(s, Some(v)),
-            None if edit => self.mode = Mode::Edit(self.settings[i].clone().unwrap_or_default()),
+        let Some(row) = self.settings.get(self.setting_at) else {
+            return;
+        };
+        match row.setting.next(row.value.as_deref(), delta) {
+            Some(v) => self.save(Some(v)),
+            None if edit => self.mode = Mode::Edit(row.value.clone().unwrap_or_default()),
             None => {}
         }
     }
 
-    fn save(&mut self, s: &Setting, value: Option<&str>) {
-        let saved = settings::set(&self.store, s.key, value).and_then(|_| self.load_settings());
+    fn save(&mut self, value: Option<&str>) {
+        let Some(row) = self.settings.get(self.setting_at) else {
+            return;
+        };
+        let (s, project) = (row.setting, row.project.clone());
+        let saved = settings::set(&self.store, project.as_ref().map(|p| p.0), s.key, value)
+            .and_then(|_| self.load_settings());
+        let whose = project.map(|p| format!("{}: ", p.1)).unwrap_or_default();
         self.flash = match saved {
-            Ok(()) if value.is_none() => format!("{} = {} (default)", s.key, s.shown(None)),
-            Ok(()) => format!("{} = {}", s.key, s.shown(value)),
+            Ok(()) if value.is_none() => format!("{whose}{} = {} (default)", s.key, s.shown(None)),
+            Ok(()) => format!("{whose}{} = {}", s.key, s.shown(value)),
             Err(e) => e.to_string(),
         };
     }
@@ -661,7 +693,7 @@ impl Board {
 
     fn step(&mut self, delta: isize) {
         if self.view == View::Settings {
-            let last = settings::ALL.len() as isize - 1;
+            let last = self.settings.len() as isize - 1;
             self.setting_at = (self.setting_at as isize).saturating_add(delta).clamp(0, last) as usize;
         }
         let nav = self.nav(self.view);
@@ -828,7 +860,7 @@ impl Board {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
                     let value = text.trim();
-                    self.save(&settings::ALL[self.setting_at], (!value.is_empty()).then_some(value));
+                    self.save((!value.is_empty()).then_some(value));
                 }
                 KeyCode::Backspace => {
                     text.pop();
@@ -1020,23 +1052,25 @@ impl Board {
     }
 
     fn settings_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<Line<'static>>, usize) {
-        let label_w = settings::ALL.iter().map(|s| s.label.len()).max().unwrap_or(0);
-        let shown: Vec<String> = settings::ALL
+        let label_w = self.settings.iter().map(|r| r.setting.label.len()).max().unwrap_or(0);
+        let shown: Vec<String> = self
+            .settings
             .iter()
-            .zip(&self.settings)
-            .map(|(s, v)| s.shown(v.as_deref()))
+            .map(|r| r.setting.shown(r.value.as_deref()).replace('\n', " "))
             .collect();
-        let value_w = shown.iter().map(|v| v.chars().count()).max().unwrap_or(0).max(5);
-        let key_w = settings::ALL.iter().map(|s| s.key.len()).max().unwrap_or(0);
-        let choices: Vec<String> = settings::ALL
+        let key_w = self.settings.iter().map(|r| r.setting.key.len()).max().unwrap_or(0);
+        let choices: Vec<String> = self
+            .settings
             .iter()
-            .map(|s| match s.choices {
+            .map(|r| match r.setting.choices {
                 [] => "enter to edit".to_string(),
-                [first, .., last] if s.choices.len() > 4 => format!("{first}–{last}"),
+                [first, .., last] if r.setting.choices.len() > 4 => format!("{first}–{last}"),
                 choices => choices.join(" · "),
             })
             .collect();
         let choices_w = choices.iter().map(|c| c.chars().count()).max().unwrap_or(0).max(7);
+        let value_w = shown.iter().map(|v| v.chars().count()).max().unwrap_or(0).max(5);
+        let value_w = value_w.min(width.saturating_sub(label_w + choices_w + 18).max(16));
         let room = width.saturating_sub(label_w + value_w + 9 + 9);
         let show_key = choices_w + 2 + key_w <= room;
         let choices_w = choices_w.min(room);
@@ -1048,13 +1082,24 @@ impl Board {
             head += "  KEY";
         }
         let mut lines = Vec::new();
-        for (i, (s, value)) in settings::ALL.iter().zip(&shown).enumerate() {
+        let mut at = 0;
+        for (i, (r, value)) in self.settings.iter().zip(&shown).enumerate() {
+            let s = r.setting;
             let on = i == self.setting_at;
-            let unset = self.settings.get(i).is_none_or(Option::is_none);
+            let unset = r.value.is_none();
+            if let Some((_, name)) = &r.project
+                && (i == 0 || self.settings[i - 1].project.as_ref().map(|p| &p.1) != Some(name))
+            {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(format!("  {}", clip(name, width.saturating_sub(2))), BOLD));
+            }
+            if on {
+                at = lines.len();
+            }
             let mut spans = vec![
                 Span::raw(if on { "› " } else { "  " }),
                 Span::styled(format!("{:<label_w$}  ", s.label), if on { BOLD } else { Style::new() }),
-                Span::raw(format!("{value:<value_w$}  ")),
+                Span::raw(format!("{:<value_w$}  ", clip(value, value_w))),
                 Span::styled(format!("{:<9}  ", if unset { "(default)" } else { "" }), DIM),
                 Span::styled(format!("{:<choices_w$}", clip(&choices[i], choices_w)), DIM),
             ];
@@ -1063,7 +1108,7 @@ impl Board {
             }
             lines.push(lit(spans, on, width));
         }
-        (vec![Line::styled(head, DIM), rule(width)], lines, self.setting_at)
+        (vec![Line::styled(head, DIM), rule(width)], lines, at)
     }
 
     fn draw(&self, f: &mut Frame) {
@@ -1152,11 +1197,21 @@ impl Board {
                 format!(" close {name} and clean up? y to confirm"),
                 Style::new().fg(Color::Yellow),
             ),
-            (Mode::Edit(text), _) => Line::from(vec![
-                Span::styled(format!(" {} › ", settings::ALL[self.setting_at].key), BOLD),
-                Span::raw(format!("{text}█")),
-                Span::styled("   enter saves · empty restores the default · esc cancels", DIM),
-            ]),
+            (Mode::Edit(text), _) => {
+                let key = self.settings.get(self.setting_at).map(|r| r.setting.key).unwrap_or_default();
+                let hint = "   enter saves · empty restores the default · esc cancels";
+                let room = (foot.width as usize).saturating_sub(key.chars().count() + 5);
+                let n = text.chars().count();
+                let mut spans = vec![Span::styled(format!(" {key} › "), BOLD)];
+                if n + hint.chars().count() < room {
+                    spans.push(Span::raw(format!("{text}█")));
+                    spans.push(Span::styled(hint, DIM));
+                } else {
+                    let tail: String = text.chars().skip((n + 1).saturating_sub(room)).collect();
+                    spans.push(Span::raw(format!("{tail}█")));
+                }
+                Line::from(spans)
+            }
         };
         f.render_widget(Paragraph::new(footer), foot);
     }

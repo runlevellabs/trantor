@@ -122,6 +122,13 @@ workers already are. Settle each interface between workers before you start them
 A ticket's description is its spec. If it is too thin to act on, fix the
 ticket first or send the missing context with `trantor tell` right after start.
 
+Each project can set a ticket workflow: `ticket.skills` (skills the worker
+invokes itself, in order), `ticket.instructions` (standing text in every ticket
+spec) and `ticket.delivery` (`branch`, or `pr`, where the worker pushes, opens
+a pull request, keeps it green and reports DONE with its URL). Check them with
+`trantor config` in the project. With `pr`, review the pull request rather than
+landing the branch yourself, and never merge it without the user's leave.
+
 ## Parallel work
 
 - Ticket workers each have a worktree, so they cannot break each other's

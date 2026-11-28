@@ -214,8 +214,62 @@ rc cog config workers.per_tab 9
 has "1 to 8" "$out" "a bad count names the range"
 rc cog config no.such.key 1
 [ "$code" = 1 ] || fail "config refuses an unknown key" "$out"
+has "ticket.delivery" "$out" "the refusal lists the project keys too"
 has "worker.provider, worker.model, worker.effort, workers.per_tab, open.target" "$out" "an unknown key lists the keys"
 ok "config"
+
+# project settings: ticket.* keys belong to the project and list under its name
+listing=$(cog config)
+[ "$(setting ticket.delivery)" = "branch (default)" ] || fail "config lists the project's delivery" "$listing"
+printf '%s\n' "$listing" | grep -qx repo || fail "the project's settings sit under its name" "$listing"
+line() { printf '%s\n' "$listing" | awk -v k="$1" '$1 == k { print NR }'; }
+[ "$(line open.target)" -lt "$(line repo)" ] && [ "$(line repo)" -lt "$(line ticket.skills)" ] \
+  || fail "the global settings come first, then the project's" "$listing"
+has "ticket.skills = ship, shepherd" "$(cog config ticket.skills ' ship ,shepherd,')" "config tidies the skill list"
+[ "$(cog config ticket.skills)" = "ship, shepherd" ] || fail "config KEY prints a project value"
+[ "$(setting ticket.skills)" = "ship, shepherd" ] || fail "a set project value is not marked default" "$(cog config)"
+rc cog config ticket.delivery merge
+[ "$code" = 1 ] || fail "config refuses a bad delivery" "$out"
+has "use branch, pr" "$out" "the refusal names the deliveries"
+rc cog config ticket.skills "ship shepherd"
+[ "$code" = 1 ] || fail "config refuses skill names without commas" "$out"
+cog config ticket.instructions "Keep it small." > /dev/null
+[ "$(cog config ticket.instructions)" = "Keep it small." ] || fail "config sets the instructions"
+has "ticket.skills = none (default)" "$(cog config --unset ticket.skills)" "config --unset restores a project default"
+[ -z "$(cog config ticket.skills)" ] || fail "an unset skill list is empty"
+cog config --unset ticket.instructions > /dev/null
+rc cog -p "$T" config ticket.delivery
+[ "$code" = 1 ] || fail "a ticket key outside a project is refused" "$out"
+has "belongs to a project" "$out" "the refusal says the key belongs to a project"
+rc cog -p "$T" config ticket.delivery pr
+[ "$code" = 1 ] || fail "setting a ticket key outside a project is refused" "$out"
+case "$(cog -p "$T" config)" in *ticket.*) fail "the listing outside a project has no ticket keys" ;; esac
+OTHER="$T/other"
+git init -q -b main "$OTHER"
+git -C "$OTHER" commit -q --allow-empty -m init
+cog -p "$OTHER" init > /dev/null
+cog config ticket.delivery pr > /dev/null
+[ "$(cog -p "$OTHER" config ticket.delivery)" = branch ] || fail "another project keeps its own delivery"
+cog -p "$OTHER" config ticket.instructions "Other rules." > /dev/null
+[ -z "$(cog config ticket.instructions)" ] || fail "this project keeps its own instructions"
+[ "$(cog config ticket.delivery)" = pr ] || fail "this project keeps its delivery"
+has "Other rules." "$(cog -p "$OTHER" config | grep ticket.instructions)" "the other project lists its own value"
+cog config --unset ticket.delivery > /dev/null
+ok "project settings"
+
+# a closed pipe ends a command quietly
+: > "$T/pipe.err"
+for _ in 1 2 3; do
+  set +e
+  cog status 2>> "$T/pipe.err" | true
+  first=${PIPESTATUS[0]}
+  cog config 2>> "$T/pipe.err" | head -n 1 > /dev/null
+  second=${PIPESTATUS[0]}
+  set -e
+  [ "$first" = 0 ] && [ "$second" = 0 ] || fail "a closed pipe ends the command with 0" "exits: $first $second"
+done
+[ ! -s "$T/pipe.err" ] || fail "a closed pipe ends the command without a panic" "$(cat "$T/pipe.err")"
+ok "closed pipe"
 
 # a worker spawned without flags gets the configured model and effort; a flag wins
 args() { tr '\n' ' ' < "$T/claude-$1.args"; }
@@ -524,6 +578,9 @@ has "TK-1 moved to In Progress" "$out" "start advances the ticket"
 [ "$(fstatus TK-1)" = "In Progress" ] || fail "advance rewrites the file"
 has "In Progress" "$(cog issues | grep TK-1)" "issues shows the new status"
 has "Do the first thing." "$(cat .trantor/workers/tk-1/spec.md)" "spec carries the description"
+spec=$(cat .trantor/workers/tk-1/spec.md)
+has "Do not push and do not open a pull request." "$spec" "a ticket spec on defaults keeps the branch rule"
+case "$spec" in *SKILLS:*|*"PROJECT INSTRUCTIONS"*|*DELIVERY:*|*"Other rules."*) fail "a ticket spec on defaults has no workflow lines" "$spec" ;; esac
 [ "$(git -C .trantor/worktrees/tk-1 branch --show-current)" = trantor/TK-1 ] || fail "ticket worker on its branch"
 rc cog wait --for 30s tk-1
 has "tk-1 DONE" "$out" "ticket worker reports"
@@ -623,13 +680,80 @@ rex send-key -s "$REX_SESSION" -b "$board" q
 board=
 ok "open picks the pull request or the ticket"
 
+cog config ticket.skills "ship, shepherd" > /dev/null
+cog config ticket.delivery pr > /dev/null
+cog config ticket.instructions "Run the linter before every push." > /dev/null
 cog start TK-2 --command "$T/agent" > /dev/null
+cog config --unset ticket.skills > /dev/null
+cog config --unset ticket.delivery > /dev/null
+cog config --unset ticket.instructions > /dev/null
+spec=$(cat .trantor/workers/tk-2/spec.md)
+cp .trantor/workers/tk-2/spec.md "$T/spec-pr.md"
+has "SKILLS: Take the ticket to completion with these skills, in this order: ship, shepherd." "$spec" "the spec names the skills in order"
+has "Invoke each one yourself" "$spec" "the spec says to invoke the skills"
+has "PROJECT INSTRUCTIONS (the project's standing instructions for every ticket):
+Run the linter before every push." "$spec" "the spec carries the project's instructions"
+has "DELIVERY: Push your branch and open a pull request" "$spec" "delivery pr asks for a pull request"
+has "report DONE with the pull request's URL" "$spec" "delivery pr says when to report"
+case "$spec" in *"Do not push"*|*"Other rules."*) fail "delivery pr drops the branch rule and other projects' lines" "$spec" ;; esac
+ok "ticket workflow in the spec"
 rc cog wait --for 30s tk-2
 pr trantor/TK-2 13 OPEN false "$PENDING"
 await tk-2 pr_checks pending "checks summed up as pending"
 await_comments TK-2 1 "a ticket without a review step still gets the comment"
 [ "$(fstatus TK-2)" = "In Progress" ] || fail "a workflow without review leaves the ticket where it is"
 ok "no review step"
+
+# a skill that moves the worktree to another branch: the pull request is found under it
+echo "TASK: move" | cog spawn mover --worktree --command "$T/agent" \
+  --env "AGENT_WORK=git checkout -q -b feature/moved" > /dev/null
+rc cog wait --for 30s mover
+has "mover DONE" "$out" "mover reports"
+pr feature/moved 31 OPEN false "$PENDING"
+await mover branch feature/moved "the recorded branch follows the worktree"
+await mover pr_number 31 "the pull request is found under the new branch"
+cog close mover > /dev/null
+git show-ref -q --verify refs/heads/feature/moved || fail "cleanup leaves a branch trantor did not create"
+ok "pull request follows the branch"
+
+# settings view at 80 columns: a section per linked project, changed in place
+cog config ticket.skills "ship, shepherd" > /dev/null
+cat > "$T/board80" <<EOF
+#!/bin/sh
+stty cols 80 rows 30
+exec env TRANTOR_HOME="$TRANTOR_HOME" "$BIN" board
+EOF
+chmod +x "$T/board80"
+board=$(rex run -s "$REX_SESSION" --focus=false --json -- "$T/board80" | jq -er '.block_ids[0]')
+sleep 1.5
+press 4
+screen=$(look)
+printf '%s\n' "$screen" > "$T/settings80.txt"
+printf '%s\n' "$screen" | grep -qx '  repo' || fail "the settings view heads the project's section" "$screen"
+case "$screen" in *"  other"*) fail "a project without a tracker has no section" "$screen" ;; esac
+has "ship, shepherd" "$(printf '%s\n' "$screen" | grep 'Ticket skills')" "the section shows the project's skills"
+has "branch · pr" "$(printf '%s\n' "$screen" | grep 'Ticket delivery')" "delivery lists its choices"
+while IFS= read -r l; do
+  [ "${#l}" -le 80 ] || fail "the settings view fits 80 columns" "$l"
+done < "$T/settings80.txt"
+press end right
+[ "$(cog config ticket.delivery)" = pr ] || fail "right steps the project's delivery" "$(cog config ticket.delivery)"
+has "repo: ticket.delivery = pr" "$(look)" "the footer names the project"
+[ "$(cog -p "$OTHER" config ticket.delivery)" = branch ] || fail "the board leaves other projects alone"
+press k enter
+rex send -s "$REX_SESSION" -b "$board" "Board rules."
+press enter
+[ "$(cog config ticket.instructions)" = "Board rules." ] || fail "the instructions field saves on enter" "$(cog config ticket.instructions)"
+has "Board rules." "$(look | grep 'Ticket instructions')" "the settings view shows the new instructions"
+press k enter
+for _ in $(seq 20); do rex send-key -s "$REX_SESSION" -b "$board" backspace; done
+press enter
+[ -z "$(cog config ticket.skills)" ] || fail "an empty skill list restores the default" "$(cog config ticket.skills)"
+rex send-key -s "$REX_SESSION" -b "$board" q
+board=
+cog config --unset ticket.delivery > /dev/null
+cog config --unset ticket.instructions > /dev/null
+ok "settings view for a project"
 
 # today view: every project on one screen, grouped by what needs the user
 pr trantor/TK-1 12 OPEN false "$PASSING"

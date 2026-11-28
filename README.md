@@ -148,6 +148,26 @@ provider. `TRANTOR_CLAUDE_MODEL` still sets the Claude model when
 or Enter change a value, Enter on the model edits it, and an empty model
 restores the default.
 
+Three settings belong to a project rather than to you, so work and home
+repositories can differ. `trantor config` lists them under the project's name
+and reads or changes them for the current project, or the one `-p DIR` names:
+
+| Key | Values | Default |
+|---|---|---|
+| `ticket.skills` | skill names separated by commas, in the order to use them | none |
+| `ticket.instructions` | text added to every ticket's spec | none |
+| `ticket.delivery` | `branch`, `pr` | `branch` |
+
+`trantor start` writes them into the ticket's spec. The worker is told to
+invoke the skills itself, in order. With `branch` it commits on its branch and
+the orchestrator lands the work; with `pr` it pushes, opens a pull request,
+stays with it until the checks pass and automatic reviews are answered, and
+reports DONE with the URL. It never merges unless the ticket says so. Trantor
+follows the branch the worktree is on, so a skill may make or rename the
+branch and the pull request is still found; cleanup still deletes only
+`trantor/` branches and leaves one a skill made. The Settings view shows a
+section for each project with a linked tracker.
+
 Workers open in a Rex session of their own, `trantor-workers`, which trantor
 creates in the background the first time it needs one; your own session gains
 no tabs. Each tab there holds up to `workers.per_tab` workers, tiled side by

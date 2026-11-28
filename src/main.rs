@@ -133,7 +133,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<EnvCmd>,
     },
-    /// List the settings, print one (KEY) or change one (KEY VALUE)
+    /// List the settings, print one (KEY) or change one (KEY VALUE); ticket.* keys belong to this project
     Config {
         /// Restore this setting to its default
         #[arg(long, value_name = "KEY", conflicts_with_all = ["key", "value"])]
@@ -559,9 +559,13 @@ fn run() -> Result<u8> {
                 Some(EnvCmd::Unset { keys }) => worker::env_unset(store, &project, &keys)?,
             }
         }
-        Cmd::Config { unset, key, value } => {
-            settings::config(store, key.as_deref(), value.as_deref(), unset.as_deref())?
-        }
+        Cmd::Config { unset, key, value } => settings::config(
+            store,
+            ctx.known()?.as_ref(),
+            key.as_deref(),
+            value.as_deref(),
+            unset.as_deref(),
+        )?,
         Cmd::Board => board::run()?,
         Cmd::Up => worker::up()?,
         Cmd::Daemon { .. } | Cmd::Hook | Cmd::Skill { .. } => unreachable!(),
@@ -579,6 +583,18 @@ fn piped(missing: &str) -> Result<String> {
 }
 
 fn main() -> ExitCode {
+    // println! panics when a reader such as `head` closes the pipe. Restoring
+    // SIGPIPE instead would also kill trantor on a write to a child or a socket.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info
+            .payload_as_str()
+            .is_some_and(|m| m.starts_with("failed printing to stdout") && m.contains("Broken pipe"))
+        {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
