@@ -81,6 +81,14 @@ screen stops changing.
 On the board: `j`/`k` move, Enter jumps to the worker's tab, `t` sends a
 follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 
+### Orchestrator
+
+`skills/cogitor/SKILL.md` is an agent skill that turns a Claude Code session
+into the command center: it starts workers, waits on them in the background,
+reviews their diffs, sends fix rounds and lands accepted work, and tells you
+what happened as it goes. Copy or link the `skills/cogitor` directory into
+your agent's skills directory to install it.
+
 ### Tickets
 
 Store the tracker's API token in the keychain, then connect it and map a
