@@ -1,6 +1,6 @@
 # Milestones
 
-What is built. Open work lives in the tracker, Jira project `KAN`; see
+What is built. Open work lives in the project's ticket tracker; see
 "Trantor builds itself" in `AGENTS.md`. Each milestone ended with a live run.
 
 ## M0 Scaffold

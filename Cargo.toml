@@ -3,6 +3,9 @@ name = "trantor"
 version = "0.1.0"
 edition = "2024"
 description = "A command center for coding agents in the terminal"
+license = "MIT"
+repository = "https://github.com/runlevellabs/trantor"
+rust-version = "1.89"
 publish = false
 
 [dependencies]

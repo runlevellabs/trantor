@@ -82,7 +82,7 @@ several runs can go at once.
 
 ## Trantor builds itself
 
-Open work lives in the tracker, not in this repository: Jira project `KAN`.
+Open work lives in the project's ticket tracker, not in this repository.
 `TASKS.md` lists finished milestones only; do not edit it on a ticket branch,
 because every other ticket branch would conflict with you.
 

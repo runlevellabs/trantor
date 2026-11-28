@@ -43,7 +43,7 @@ struct Cli {
 enum Cmd {
     /// Create or reopen this project's state and list its workers
     Init,
-    /// Start a worker in a new tab; the spec comes from --spec or stdin
+    /// Start a worker in a new pane; the spec comes from --spec or stdin
     Spawn(SpawnArgs),
     /// Block until a worker reports, dies or goes quiet.
     /// Exit 0 = something to handle, 2 = timeout, 3 = nobody working
@@ -70,7 +70,7 @@ enum Cmd {
         #[arg(required = true)]
         keys: Vec<String>,
     },
-    /// Jump to a worker's tab
+    /// Go to a worker's pane
     Focus { id: String },
     /// List workers and their state
     Status {
@@ -102,7 +102,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TrackerCmd,
     },
-    /// Map a tracker project key (such as KAN) to this repository
+    /// Map a tracker project key (such as PROJ) to this repository
     Link {
         key: String,
         /// Extra filter in the tracker's query language; '' for none
@@ -199,7 +199,7 @@ enum TrackerCmd {
 enum IssueCmd {
     /// File a ticket in a linked project and print its key and URL
     New {
-        /// Linked project key, such as KAN
+        /// Linked project key, such as PROJ
         key: String,
         #[arg(long)]
         title: String,
@@ -218,7 +218,7 @@ enum IssueCmd {
 
 #[derive(Args)]
 struct StartArgs {
-    /// Ticket key, such as KAN-12
+    /// Ticket key, such as PROJ-12
     key: String,
     #[arg(long)]
     provider: Option<String>,
