@@ -63,6 +63,24 @@ session=$(printf '%s' "$created" | jq -er '.session_id')
 REX_BLOCK=$(printf '%s' "$created" | jq -er '.initial_windows[0].block_ids[0]')
 export REX_SESSION=$session REX_BLOCK
 
+# the skill built into the binary; no terminal, project or daemon needed
+outside() { (cd "$T" && env -u REX_SESSION -u REX_SERVER -u REX_BLOCK HOME="$T/fakehome" "$BIN" "$@"); }
+SKILL="$T/skills/cogitor/SKILL.md"
+outside skill show > "$T/skill.md"
+cmp -s "$T/skill.md" "$here/skills/cogitor/SKILL.md" || fail "skill show prints the skill"
+has "$SKILL" "$(outside skill install --dir "$T/skills")" "install prints the path"
+cmp -s "$SKILL" "$here/skills/cogitor/SKILL.md" || fail "install writes the skill"
+has "is up to date" "$(outside skill install --dir "$T/skills")" "install again is up to date"
+echo "local edit" >> "$SKILL"
+rc outside skill install --dir "$T/skills"
+[ "$code" = 1 ] || fail "install refuses a changed file" "$out"
+has "differs" "$out" "install says the file differs"
+has "local edit" "$(cat "$SKILL")" "changed file left alone"
+outside skill install --dir "$T/skills" --force > /dev/null
+cmp -s "$SKILL" "$here/skills/cogitor/SKILL.md" || fail "--force replaces the file"
+has "$T/fakehome/.claude/skills/cogitor/SKILL.md" "$(outside skill install)" "install defaults to ~/.claude/skills"
+ok "skill"
+
 # init
 out=$(cog init)
 has "no workers yet" "$out" "init lists no workers"

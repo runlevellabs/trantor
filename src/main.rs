@@ -6,6 +6,7 @@ mod git;
 mod hook;
 mod mux;
 mod project;
+mod skill;
 mod store;
 mod task;
 mod tracker;
@@ -137,6 +138,26 @@ enum Cmd {
     Daemon {
         #[command(subcommand)]
         cmd: DaemonCmd,
+    },
+    /// Print or install the orchestrator skill built into this binary
+    Skill {
+        #[command(subcommand)]
+        cmd: SkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Print the skill
+    Show,
+    /// Write DIR/cogitor/SKILL.md
+    Install {
+        /// Skills directory [default: ~/.claude/skills]
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Replace a skill file that differs from this version's
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -304,6 +325,15 @@ fn run() -> Result<u8> {
             let _ = hook::run();
             return Ok(0);
         }
+        Cmd::Skill { cmd } => {
+            return match cmd {
+                SkillCmd::Show => {
+                    skill::show();
+                    Ok(0)
+                }
+                SkillCmd::Install { dir, force } => skill::install(dir.clone(), *force),
+            };
+        }
         _ => daemon::ensure()?,
     }
 
@@ -460,7 +490,7 @@ fn run() -> Result<u8> {
         }
         Cmd::Board => board::run()?,
         Cmd::Up => worker::up()?,
-        Cmd::Daemon { .. } | Cmd::Hook => unreachable!(),
+        Cmd::Daemon { .. } | Cmd::Hook | Cmd::Skill { .. } => unreachable!(),
     }
     Ok(0)
 }
