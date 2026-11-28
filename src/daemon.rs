@@ -106,9 +106,14 @@ pub fn run() -> Result<()> {
     let built = exe.as_deref().and_then(mtime);
     let mut n: u64 = 0;
     loop {
-        // A rebuilt binary means this process runs old code; exit and let the
-        // next command start the new one.
+        // A replaced binary means this process runs old code. Become the new
+        // one in place: exiting would leave nothing watching the workers until
+        // someone happened to run a command.
         if n % 20 == 0 && exe.as_deref().and_then(mtime) != built {
+            if let Some(exe) = exe.as_deref().filter(|e| e.is_file()) {
+                let failed = Command::new(exe).args(["daemon", "run"]).exec();
+                eprintln!("{} could not restart: {failed}", now());
+            }
             return Ok(());
         }
         match store.workers_with_status("working") {

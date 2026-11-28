@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::daemon;
 use crate::mux;
 use crate::store::{IssueRow, Store, Worker};
 use crate::task::worker_for;
@@ -607,6 +608,7 @@ fn pump(board: &mut Board, term: &mut DefaultTerminal, rx: mpsc::Receiver<Msg>) 
         if ticked.elapsed() >= Duration::from_secs(1) {
             ticked = Instant::now();
             dirty = true;
+            let _ = daemon::ensure();
         }
     }
 }
