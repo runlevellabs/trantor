@@ -113,10 +113,9 @@ fn issue_group(i: &IssueRow) -> usize {
     }
 }
 
-// Workers carry no pull request fields until PR tracking lands; this is the
-// one place that must then read them (open, not a draft, checks passing).
-fn merge_url(_w: &Worker) -> Option<&str> {
-    None
+fn merge_url(w: &Worker) -> Option<&str> {
+    let ready = w.pr_number > 0 && w.pr_state == "open" && !w.pr_draft && w.pr_checks == "passing";
+    ready.then_some(w.pr_url.as_str()).filter(|u| !u.is_empty())
 }
 
 fn today_rows(everyone: &[Worker], issues: &[IssueRow], since: i64) -> Vec<TodayRow> {
@@ -593,7 +592,7 @@ impl Board {
             Span::styled(format!("  {}   ", self.day), BOLD),
             Span::styled(
                 format!(
-                    "{} ready to merge · {} need you · {} in progress · {} up next · {} done since yesterday",
+                    "{} ready · {} need you · {} in progress · {} up next · {} done",
                     count(READY),
                     count(NEEDS_YOU),
                     count(IN_PROGRESS),
@@ -617,12 +616,18 @@ impl Board {
         let project_w = self.today.iter().map(|r| project(r).chars().count()).max().unwrap_or(0);
         let many = self.today.iter().any(|r| project(r) != project(&self.today[0]));
         let project_w = if many { project_w + 2 } else { 0 };
-        let room = width.saturating_sub(label_w + project_w + 24);
+        let pr = |r: &TodayRow| r.worker.as_ref().map(Worker::pr).unwrap_or_default();
+        let pr_w = self.today.iter().map(|r| pr(r).chars().count()).max().unwrap_or(0);
+        let pr_col = if pr_w > 0 { pr_w + 2 } else { 0 };
+        let room = width.saturating_sub(label_w + project_w + pr_col + 24);
         let t = now();
         let mut lines = Vec::new();
         let mut at = 0;
         for (g, name) in TODAY_GROUPS.iter().enumerate() {
-            heading(&mut lines, *name, count(g));
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {name}"), BOLD),
+                Span::styled(format!(" {}", count(g)), DIM),
+            ]));
             for r in self.today.iter().filter(|r| r.group == g) {
                 let on = Some(r.id()) == self.today_at;
                 if on {
@@ -652,6 +657,13 @@ impl Board {
                     Span::styled(format!("  {:<12} ", clip(&state, 12)), style),
                     Span::styled(format!("{since:>4}"), DIM),
                 ];
+                if pr_w > 0 {
+                    let pr = pr(r);
+                    spans.push(Span::styled(
+                        format!("  {pr:<pr_w$}"),
+                        Style::new().fg(pr_color(&pr)),
+                    ));
+                }
                 if many {
                     spans.push(Span::styled(format!("  {}", project(r)), DIM));
                 }

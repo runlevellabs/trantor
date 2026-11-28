@@ -350,6 +350,30 @@ await tk-2 pr_checks pending "checks summed up as pending"
 await_comments TK-2 1 "a ticket without a review step still gets the comment"
 [ "$(fstatus TK-2)" = "In Progress" ] || fail "a workflow without review leaves the ticket where it is"
 ok "no review step"
+
+# today view: every project on one screen, grouped by what needs the user
+pr cogitor/TK-1 12 OPEN false "$PASSING"
+await tk-1 pr_checks passing "checks back to passing"
+jq '. + [{"key": "TK-3", "title": "Third ticket", "status": "To Do", "category": "todo", "kind": "Task", "description": ""}]' \
+  "$ISSUES" > "$T/issues.next"
+mv "$T/issues.next" "$ISSUES"
+cog sync > /dev/null
+board=$(cog up | awk '{ print $NF }')
+sleep 1.5
+rex send-key -s "$REX_SESSION" -b "$board" 3
+sleep 0.5
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+printf '%s\n' "$screen" > "$T/today.txt"
+for group in "Ready to merge 1" "Needs you" "In progress 1" "Up next 1" "Done since yesterday 0"; do
+  has "$group" "$screen" "today shows $group"
+done
+has "1 ready · 0 need you · 1 in progress · 1 up next · 0 done" "$screen" "today header counts"
+has "$(date '+%a %-d %b %Y')" "$screen" "today header has the date"
+has "#12 passing" "$(printf '%s\n' "$screen" | grep TK-1)" "a passing open PR is ready to merge"
+has "Third ticket" "$(printf '%s\n' "$screen" | grep TK-3)" "a todo ticket is up next"
+rex send-key -s "$REX_SESSION" -b "$board" q
+board=
+ok "today view"
 echo wip > .cogitor/worktrees/tk-2/wip.txt
 jq '(.[] | select(.key == "TK-1" or .key == "TK-2")) |= (.status = "Done" | .category = "done")' \
   "$ISSUES" > "$T/issues.next"
@@ -366,6 +390,16 @@ note=$(cog status --json | jq -r '.[] | select(.name == "tk-2") | .note')
 has "uncommitted work is here" "$note" "the kept worker says why"
 cog close tk-2 > /dev/null
 ok "close-out on Done"
+
+board=$(cog up | awk '{ print $NF }')
+sleep 1.5
+rex send-key -s "$REX_SESSION" -b "$board" 3
+sleep 0.5
+screen=$(rex capture -s "$REX_SESSION" -b "$board" --trim)
+has "Done since yesterday 2" "$screen" "today lists tickets done since yesterday"
+rex send-key -s "$REX_SESSION" -b "$board" q
+board=
+ok "today view after close-out"
 
 echo
 echo "e2e passed: $pass checks"
