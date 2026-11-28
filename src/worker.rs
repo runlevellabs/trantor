@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{IsTerminal, Read};
@@ -12,7 +12,7 @@ use crate::agent;
 use crate::cleanup;
 use crate::daemon;
 use crate::git::git;
-use crate::mux::{self, PaneState, Spawn};
+use crate::mux::{self, PaneState, Place, Spawn};
 use crate::project::Project;
 use crate::settings;
 use crate::store::{NewWorker, Scope, Store, Worker};
@@ -216,6 +216,61 @@ fn extra_protocol() -> String {
     }
 }
 
+const WORKERS_SESSION: &str = "workers.session";
+
+fn placement(
+    store: &Store,
+    backend: &dyn mux::Backend,
+    chosen: Option<String>,
+) -> Result<(String, Place)> {
+    let session = match chosen {
+        Some(session) => session,
+        None => match store.setting(WORKERS_SESSION)? {
+            Some(session) if backend.session_alive(&session) => session,
+            _ => {
+                let place = Place::Session {
+                    label: "trantor-workers".into(),
+                    tab: "workers 1".into(),
+                };
+                return Ok((String::new(), place));
+            }
+        },
+    };
+    let per_tab: usize = settings::get(store, "workers.per_tab")?.parse()?;
+    let ours: HashSet<String> = store
+        .workers(None)?
+        .into_iter()
+        .filter(|w| w.session == session)
+        .map(|w| w.pane)
+        .collect();
+    let tabs = backend.tabs(&session)?;
+    let free = tabs.iter().find(|t| {
+        !t.tiles.is_empty()
+            && t.tiles.len() < per_tab
+            && t.tiles.iter().all(|tile| ours.contains(&tile.pane))
+    });
+    if let Some(tab) = free {
+        let area = |r: &[f64; 4]| r[2] * r[3];
+        let mut big = &tab.tiles[0];
+        for tile in &tab.tiles[1..] {
+            if area(&tile.rect) > area(&big.rect) + 1e-6 {
+                big = tile;
+            }
+        }
+        let place = Place::Split {
+            anchor: big.pane.clone(),
+            below: big.rect[3] > big.rect[2] + 1e-6,
+            ratio: 50,
+        };
+        return Ok((session, place));
+    }
+    let label = (1..)
+        .map(|n| format!("workers {n}"))
+        .find(|l| tabs.iter().all(|t| t.label != *l))
+        .unwrap_or_default();
+    Ok((session, Place::Tab(label)))
+}
+
 pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
     let id = o.id.as_str();
     if !valid_id(id) {
@@ -231,10 +286,7 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         .into_iter()
         .map(|(k, v)| (k, v.replace("<root>", &root)))
         .collect();
-    let (backend_name, session) = match o.session {
-        Some(session) => ("rex", session),
-        None => mux::current()?,
-    };
+    let backend_name = "rex";
     if let Some(w) = store.worker(project.id, id)? {
         bail!(
             "worker {id} already exists (status: {}); pick a new ID or use: trantor tell {id}",
@@ -322,15 +374,20 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
     env.push(("TRANTOR_REPORT".into(), report.to_string_lossy().into_owned()));
 
     let backend = mux::get(backend_name)?;
+    let chosen = o.session.is_some();
+    let (session, place) = placement(store, backend.as_ref(), o.session)?;
     let pane = backend.spawn(&Spawn {
         session: &session,
         label: id,
         cwd: &cwd,
         argv: &launch.argv,
         env: &env,
-        beside: None,
+        place,
         keep_open: true,
     })?;
+    if !chosen && pane.session != session {
+        store.set_setting(WORKERS_SESSION, Some(&pane.session))?;
+    }
 
     let env_json = serde_json::to_string(&user_env.iter().cloned().collect::<BTreeMap<_, _>>())?;
     let env_line: Vec<String> = user_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -543,7 +600,11 @@ pub fn up() -> Result<()> {
         cwd: &env::current_dir()?,
         argv: &[exe, "board".into()],
         env: &vars,
-        beside: Some(&here),
+        place: Place::Split {
+            anchor: here,
+            below: false,
+            ratio: 45,
+        },
         keep_open: false,
     })?;
     println!("board opened to the right of this pane: {}", pane.pane);

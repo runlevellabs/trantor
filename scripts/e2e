@@ -80,12 +80,23 @@ db() { sqlite3 -cmd ".timeout 5000" "$TRANTOR_HOME/trantor.db" "$@"; }
 rc() { set +e; "$@" > "$T/out" 2>&1; code=$?; set -e; out=$(cat "$T/out"); }
 
 finish() {
-  for id in $(cog status --all --json 2>/dev/null | jq -r '.[] | select(.status != "closed") | .name'); do
-    cog close --keep "$id" > /dev/null 2>&1 || true
+  # A failure inside `TRANTOR_HOME=x fn` runs this trap with x still set, so
+  # name every state directory rather than trusting $TRANTOR_HOME.
+  for h in "$T/home" "$T/state-tiles"; do
+    [ -d "$h" ] || continue
+    for id in $(TRANTOR_HOME="$h" cog status --all --json 2>/dev/null | jq -r '.[] | select(.status != "closed") | .name'); do
+      TRANTOR_HOME="$h" cog close --keep "$id" > /dev/null 2>&1 || true
+    done
   done
-  cog daemon stop > /dev/null 2>&1 || true
-  for h in "$T/state-old" "$T/state-new"; do
+  for h in "$T/home" "$T/state-old" "$T/state-new" "$T/state-tiles"; do
     [ ! -d "$h" ] || TRANTOR_HOME="$h" cog daemon stop > /dev/null 2>&1 || true
+  done
+  for h in "$T/home" "$T/state-tiles"; do
+    [ -f "$h/trantor.db" ] || continue
+    for s in $(sqlite3 -cmd ".timeout 5000" "$h/trantor.db" \
+      "SELECT session FROM workers UNION SELECT value FROM settings WHERE key = 'workers.session'" 2>/dev/null); do
+      rex kill "$s" > /dev/null 2>&1 || true
+    done
   done
   [ -z "${session:-}" ] || rex kill "$session" > /dev/null 2>&1 || true
   [ -z "${far:-}" ] || rex kill "$far" > /dev/null 2>&1 || true
@@ -96,6 +107,7 @@ trap finish EXIT
 created=$(rex new --autostart=false "e2e-$(basename "$T")" -c "$T" --json)
 session=$(printf '%s' "$created" | jq -er '.session_id')
 REX_BLOCK=$(printf '%s' "$created" | jq -er '.initial_windows[0].block_ids[0]')
+here_tab=$(printf '%s' "$created" | jq -er '.initial_windows[0].window_id')
 export REX_SESSION=$session REX_BLOCK
 # Without this, focus would switch the user's own Rex app to this session.
 export REX_CLIENT=e2e-no-app
@@ -375,13 +387,59 @@ has "PROJECT" "$out" "status --all from elsewhere"
 (cd "$T" && cog peek echo1 3 > /dev/null) || fail "worker resolves from outside its project"
 ok "cross-project lookup"
 
-# close everything; no tab may outlive its worker
+# close everything; no pane may outlive its worker
 cog close alpha asker delta echo1 hooked > /dev/null
-left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|envy|beta|gamma|delta|echo1|hooked)$' || true)
-[ "$left" = 0 ] || fail "tabs left open: $left"
+WS=$(db "SELECT value FROM settings WHERE key = 'workers.session'")
+left=$(rex session inspect "$WS" --json | jq -r '.windows[]?.layers[].blocks[].label' | grep -Ec '^(alpha|asker|envy|beta|gamma|delta|echo1|hooked)$' || true)
+[ "$left" = 0 ] || fail "panes left open: $left"
 rc cog spawn alpha --command "$T/agent" --spec /dev/null
 [ "$code" = 1 ] || fail "spawn refuses an existing ID"
 ok "close"
+
+# workers tile into a session of their own, at most workers.per_tab panes a tab
+tiles() { TRANTOR_HOME="$T/state-tiles" cog "$@"; }
+tile() { echo "TASK: tile" | tiles spawn "$1" --command "sleep 600" > /dev/null; }
+tsession() { tiles status --json | jq -r --arg n "$1" '.[] | select(.name == $n) | .session'; }
+layout() { rex session inspect "$1" --json | jq -c '[.windows[]? | "\(.label): \([.layers[].blocks[].label] | sort | join(" "))"]'; }
+tabs_here() { rex window ls -s "$REX_SESSION" --json | jq '.windows | length'; }
+[ "$(tabs_here)" = 1 ] || fail "the script's session starts with one tab" "$(tabs_here)"
+tiles config workers.per_tab 2 > /dev/null
+tile t1
+tile t2
+tile t3
+TS=$(tsession t1)
+[ -n "$TS" ] && [ "$TS" != "$REX_SESSION" ] || fail "workers open outside the script's session" "$TS"
+[ "$(tsession t2)" = "$TS" ] && [ "$(tsession t3)" = "$TS" ] || fail "workers share one session"
+[ "$(TRANTOR_HOME="$T/state-tiles" db "SELECT value FROM settings WHERE key = 'workers.session'")" = "$TS" ] || fail "the workers session is remembered"
+case "$(tiles config)" in *workers.session*) fail "the remembered session stays out of config" ;; esac
+[ "$(rex session inspect "$TS" --json | jq -r .label)" = trantor-workers ] || fail "the workers session is labelled"
+[ "$(layout "$TS")" = '["workers 1: t1 t2","workers 2: t3"]' ] || fail "two panes in one tab, the third in a second" "$(layout "$TS")"
+side=$(rex session inspect "$TS" --json | jq -c '[.windows[0].layers[0].layout.split | .direction, .before.rect, .after.rect]')
+[ "$side" = '["horizontal",[0,0,0.5,1],[0.5,0,0.5,1]]' ] || fail "two panes sit side by side" "$side"
+tiles close --keep t1 > /dev/null
+tile t4
+[ "$(layout "$TS")" = '["workers 1: t2 t4","workers 2: t3"]' ] || fail "a closed worker frees its place" "$(layout "$TS")"
+tiles config workers.per_tab 1 > /dev/null
+tile t5
+tile t6
+[ "$(layout "$TS")" = '["workers 1: t2 t4","workers 2: t3","workers 3: t5","workers 4: t6"]' ] || fail "per_tab 1 gives a tab each" "$(layout "$TS")"
+tiles config workers.per_tab 4 > /dev/null
+tiles close --keep t2 t3 t4 t5 t6 > /dev/null
+tile q1
+tile q2
+tile q3
+tile q4
+[ "$(layout "$TS")" = '["workers 1: q1 q2 q3 q4"]' ] || fail "four workers share a tab" "$(layout "$TS")"
+grid=$(rex session inspect "$TS" --json | jq -c '[.windows[0].layers[0].layout | .. | objects | select(has("block_id")) | .rect] | sort')
+[ "$grid" = '[[0,0,0.5,0.5],[0,0.5,0.5,0.5],[0.5,0,0.5,0.5],[0.5,0.5,0.5,0.5]]' ] || fail "four panes make a two by two grid" "$grid"
+tiles close --keep q1 q2 q3 q4 > /dev/null
+rex kill "$TS" > /dev/null
+tile t7
+[ -n "$(tsession t7)" ] && [ "$(tsession t7)" != "$TS" ] || fail "a gone workers session is made again"
+[ "$(layout "$(tsession t7)")" = '["workers 1: t7"]' ] || fail "the new session holds only the worker" "$(layout "$(tsession t7)")"
+tiles close --keep t7 > /dev/null
+[ "$(tabs_here)" = 1 ] || fail "the script's session gains no tab" "$(tabs_here)"
+ok "tiled panes"
 
 # tickets from a file tracker: link, list, start, focus, close-out on Done
 ISSUES="$T/issues.json"
@@ -449,11 +507,12 @@ ok "start"
 
 active() { rex session inspect "$1" --json | jq -r '.active_window_id'; }
 wfield() { cog status --json | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]'; }
-[ "$(active "$REX_SESSION")" != "$(wfield tk-1 window)" ] || fail "the ticket's tab starts in the background"
+[ "$(wfield tk-1 session)" = "$WS" ] || fail "the ticket's worker opens in the workers session"
+[ "$(active "$REX_SESSION")" = "$here_tab" ] || fail "the ticket's worker leaves this session alone"
 rc cog start TK-1 --command "$T/agent"
 has "already has a worker" "$out" "second start says a worker exists"
 [ "$(cog status --json | jq '[.[] | select(.name == "tk-1")] | length')" = 1 ] || fail "second start spawns nothing"
-[ "$(active "$REX_SESSION")" = "$(wfield tk-1 window)" ] || fail "second start makes the worker's tab active"
+[ "$(active "$WS")" = "$(wfield tk-1 window)" ] || fail "second start makes the worker's tab active"
 [ "$code" = 1 ] || fail "focus with no Rex app fails" "$out"
 has 'client target "e2e-no-app" not found' "$out" "focus passes on Rex's error"
 case "$out" in *focused*) fail "focus claims success it did not have" "$out" ;; esac

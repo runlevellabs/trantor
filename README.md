@@ -5,7 +5,7 @@ A command center for coding agents in the terminal.
 Running many agents at once gets messy: tabs pile up, tickets drift, and you
 lose the thread switching between them. Trantor keeps you in one place. You
 talk to one orchestrator agent. It starts a worker per ticket, each in its own
-tab and worktree, tells you when one finishes or needs you, and closes the tab
+pane and worktree, tells you when one finishes or needs you, and closes the pane
 and the worktree when the work has merged.
 
 Status: early. The worker lifecycle, the board and Jira work on Rex. Pull
@@ -26,7 +26,7 @@ One binary, three faces over one state store:
 |---|---|
 | Project | A repository, plus its tracker mapping |
 | Task | A ticket in Jira, GitHub, GitLab or Linear, or a local ad-hoc task |
-| Worker | An agent CLI in its own tab, bound to one task, worktree and branch |
+| Worker | An agent CLI in its own pane, bound to one task, worktree and branch |
 | Event | A worker state change: reported, quiet or dead |
 | Backend | The terminal that hosts workers. Rex today; native terminals later |
 
@@ -55,13 +55,13 @@ Run these from a project directory, inside a Rex pane.
 ```sh
 trantor up                                # open the board beside this pane
 trantor init                              # open the project's state
-trantor spawn api-fix --spec spec.md      # start a worker in a new tab
+trantor spawn api-fix --spec spec.md      # start a worker in a new pane
 trantor spawn ui --worktree < spec.md     # isolated worktree on branch trantor/ui
 trantor wait                              # block until a worker reports, dies or goes quiet
 trantor status --all                      # every worker in every project
 trantor tell api-fix "also cover the 404" # follow-up round, same worker
 trantor peek api-fix                      # tail of the worker's screen
-trantor close api-fix                     # close the tab and clean up
+trantor close api-fix                     # close the pane and clean up
 trantor clean                             # sweep closed workers
 ```
 
@@ -78,7 +78,7 @@ Claude workers report their state through hooks, so `WAITING`, `IDLE` and the
 report arrive at once. Other agents fall back to `QUIET`, which fires when the
 screen stops changing.
 
-On the board: `j`/`k` move, Enter jumps to the worker's tab, `t` sends a
+On the board: `j`/`k` move, Enter jumps to the worker's pane, `t` sends a
 follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 
 ### Orchestrator
@@ -114,8 +114,8 @@ trantor issue show KAN-12       # title, status, assignee, URL and description
 trantor issue comment KAN-12 "Blocked on the API key"
 ```
 
-`trantor start` on a ticket that already has a worker jumps to its tab. When a
-ticket reaches Done, trantor closes the worker's tab, sends a clean worktree to
+`trantor start` on a ticket that already has a worker jumps to its pane. When a
+ticket reaches Done, trantor closes the worker's pane, sends a clean worktree to
 the Trash and deletes the merged branch. A worktree with uncommitted work
 stays, and the board says why.
 
@@ -147,6 +147,13 @@ provider. `TRANTOR_CLAUDE_MODEL` still sets the Claude model when
 `worker.model` is unset. On the board, `4` opens the Settings view: `←`/`→`
 or Enter change a value, Enter on the model edits it, and an empty model
 restores the default.
+
+Workers open in a Rex session of their own, `trantor-workers`, which trantor
+creates in the background the first time it needs one; your own session gains
+no tabs. Each tab there holds up to `workers.per_tab` workers, tiled side by
+side, and tabs are named `workers 1`, `workers 2` and so on. A new worker takes
+the first free place, so closing one frees room for the next. `--session S` on
+`spawn` or `start` tiles workers into session S instead.
 
 The macOS `security` prompt cuts a pasted secret at 128 characters, which is
 shorter than an Atlassian token; pass the token as shown instead.
