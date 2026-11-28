@@ -28,12 +28,20 @@ finishes it.
 
 ## M3 Jira
 
-- [ ] Config file: site, account, project key to repository mapping
-- [ ] `Tracker` trait; Jira implementation (search, get, transition, comment)
-- [ ] Issues and Today views on the board
-- [ ] Launch from an issue: worktree, branch, In Progress, spec built from the ticket
-- [ ] PR tracking through `gh`; issue moves to In Review when the PR opens
-- [ ] Close-out: PR merged or issue Done closes the tab and cleans up
+Jira needs a real site and token, so it is proven by live runs, not by `scripts/e2e`.
+
+- [x] `cogitor tracker add jira`: site and account in the store, token in the keychain
+- [x] `Tracker` trait; Jira implementation (search, get, move to In Progress)
+- [x] `cogitor link KEY`: map a tracker project to a repository, with a query filter
+- [x] `cogitor start KEY`: worktree, branch `cogitor/KEY`, spec built from the ticket, In Progress
+- [x] Daemon syncs issues every minute; `cogitor sync` does it now
+- [x] Close-out: a ticket that reaches Done closes the worker and cleans up; uncommitted work stays
+- [x] Issues view on the board: start or focus, open in the browser
+- [ ] PR tracking through `gh`: the ticket moves to In Review and gets the PR link when the PR opens
+- [ ] Close-out on merge: a merged PR closes the worker and deletes the branch whose tip the PR merged
+- [ ] Today view: ready to merge, needs you, in progress, up next, done since yesterday
+- [ ] Project filter on the Issues view (left and right)
+- [ ] `tracker add` reads the token itself and stores it in the keychain
 
 ## M4 Orchestrator
 

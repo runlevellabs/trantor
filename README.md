@@ -8,8 +8,8 @@ talk to one orchestrator agent. It starts a worker per ticket, each in its own
 tab and worktree, tells you when one finishes or needs you, and closes the tab
 and the worktree when the work has merged.
 
-Status: early. The worker lifecycle and the board work on Rex. The tracker
-integrations are next; see `TASKS.md`.
+Status: early. The worker lifecycle, the board and Jira work on Rex. Pull
+request tracking and more trackers are next; see `TASKS.md`.
 
 ## How it fits together
 
@@ -81,6 +81,31 @@ screen stops changing.
 On the board: `j`/`k` move, Enter jumps to the worker's tab, `t` sends a
 follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 
+### Tickets
+
+Store the tracker's API token in the keychain, then connect it and map a
+project key to a repository:
+
+```sh
+security add-generic-password -U -s cogitor-jira -a you@example.com -w "$(pbpaste)"
+cogitor tracker add jira --site https://yourco.atlassian.net --account you@example.com
+cogitor link KAN                # run in the repository KAN's tickets belong to
+cogitor issues                  # cached issues; the daemon refreshes them every minute
+cogitor start KAN-12            # worktree, branch cogitor/KAN-12, spec from the ticket, In Progress
+```
+
+`cogitor start` on a ticket that already has a worker jumps to its tab. When a
+ticket reaches Done, cogitor closes the worker's tab, sends a clean worktree to
+the Trash and deletes the merged branch. A worktree with uncommitted work
+stays, and the board says why.
+
+`cogitor link` shows issues assigned to you or to nobody; `--jql` sets another
+filter. On the board, `2` or Tab opens the Issues view: Enter starts or
+focuses, `o` opens the ticket in the browser, `s` syncs now.
+
+The macOS `security` prompt cuts a pasted secret at 128 characters, which is
+shorter than an Atlassian token; pass the token as shown instead.
+
 ### Environment
 
 | Variable | Use |
@@ -88,6 +113,7 @@ follow-up, `x` closes the worker, `a` shows closed workers, `q` quits.
 | `COGITOR_HOME` | State directory (default `~/.local/state/cogitor`) |
 | `COGITOR_TRASH` | Command that moves a path to the Trash (default `trash`, then `gio trash`) |
 | `COGITOR_CLAUDE_MODEL` | Default model for Claude workers |
+| `COGITOR_TRACKER_TOKEN` | Tracker token, for machines without a keychain |
 
 Extra rules for every worker go in `~/.config/cogitor/protocol.md`; cogitor
 appends them to each spec.

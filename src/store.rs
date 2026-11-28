@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use serde::Serialize;
 
 use crate::mux::Pane;
+use crate::tracker::{Account, Issue};
 use crate::util::now;
 
 const MIGRATIONS: &[&str] = &["
@@ -55,12 +56,46 @@ CREATE INDEX events_pending ON events(delivered, worker_id);
 ", "
 ALTER TABLE workers ADD COLUMN activity TEXT NOT NULL DEFAULT '';
 ALTER TABLE workers ADD COLUMN note TEXT NOT NULL DEFAULT '';
+", "
+CREATE TABLE trackers (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  site TEXT NOT NULL,
+  account TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  UNIQUE (kind, site)
+);
+CREATE TABLE links (
+  tracker_id INTEGER NOT NULL REFERENCES trackers(id),
+  key TEXT NOT NULL,
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  filter TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tracker_id, key)
+);
+CREATE TABLE issues (
+  tracker_id INTEGER NOT NULL REFERENCES trackers(id),
+  key TEXT NOT NULL,
+  project_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL,
+  category TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  assignee TEXT NOT NULL,
+  priority TEXT NOT NULL,
+  url TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  seen_at INTEGER NOT NULL,
+  done_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tracker_id, key)
+);
+ALTER TABLE workers ADD COLUMN task TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN tracker_id INTEGER NOT NULL DEFAULT 0;
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
     w.effort, w.cwd, w.branch, w.backend, w.session, w.window, w.pane, w.status, \
     w.report_status, w.round, w.quiet_secs, w.screen_hash, w.screen_since, w.quiet_reported, \
-    w.env, w.spawned_at, w.updated_at, w.activity, w.note";
+    w.env, w.spawned_at, w.updated_at, w.activity, w.note, w.task, w.tracker_id";
 
 pub fn home() -> PathBuf {
     if let Some(dir) = env::var_os("COGITOR_HOME") {
@@ -100,6 +135,8 @@ pub struct Worker {
     pub updated_at: i64,
     pub activity: String,
     pub note: String,
+    pub task: String,
+    pub tracker_id: i64,
 }
 
 impl Worker {
@@ -134,6 +171,32 @@ pub struct NewWorker<'a> {
     pub pane: &'a Pane,
     pub quiet_secs: i64,
     pub env: &'a str,
+    pub task: &'a str,
+    pub tracker_id: i64,
+}
+
+pub struct TrackerRow {
+    pub id: i64,
+    pub account: Account,
+}
+
+pub struct Link {
+    pub tracker_id: i64,
+    pub key: String,
+    pub project_id: i64,
+    pub project: String,
+    pub root: String,
+    pub filter: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct IssueRow {
+    pub tracker_id: i64,
+    #[serde(flatten)]
+    pub issue: Issue,
+    pub project: String,
+    pub root: String,
+    pub done_at: i64,
 }
 
 pub struct ProjectRow {
@@ -278,8 +341,10 @@ impl Store {
         let t = now();
         self.conn.execute(
             "INSERT INTO workers (project_id, name, provider, model, effort, cwd, branch, backend, \
-             session, window, pane, status, quiet_secs, screen_since, env, spawned_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'working', ?12, ?13, ?14, ?13, ?13)",
+             session, window, pane, status, quiet_secs, screen_since, env, spawned_at, updated_at, \
+             task, tracker_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'working', ?12, ?13, ?14, ?13, ?13, \
+             ?15, ?16)",
             params![
                 w.project_id,
                 w.name,
@@ -294,7 +359,9 @@ impl Store {
                 w.pane.pane,
                 w.quiet_secs,
                 t,
-                w.env
+                w.env,
+                w.task,
+                w.tracker_id
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -323,6 +390,172 @@ impl Store {
         sql.push_str(&format!("WHERE id = ?{}", args.len()));
         self.conn.execute(&sql, &args[..])?;
         Ok(())
+    }
+
+    pub fn archive(&self, worker_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET archived = 1 WHERE id = ?1",
+            params![worker_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn tracker_upsert(&self, a: &Account) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO trackers (kind, site, account, secret) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (kind, site) DO UPDATE SET account = ?3, secret = ?4",
+            params![a.kind, a.site, a.account, a.secret],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM trackers WHERE kind = ?1 AND site = ?2",
+            params![a.kind, a.site],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn trackers(&self) -> Result<Vec<TrackerRow>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, kind, site, account, secret FROM trackers ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TrackerRow {
+                id: r.get(0)?,
+                account: Account {
+                    kind: r.get(1)?,
+                    site: r.get(2)?,
+                    account: r.get(3)?,
+                    secret: r.get(4)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn link_set(&self, tracker_id: i64, key: &str, project_id: i64, filter: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO links (tracker_id, key, project_id, filter) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (tracker_id, key) DO UPDATE SET project_id = ?3, filter = ?4",
+            params![tracker_id, key, project_id, filter],
+        )?;
+        Ok(())
+    }
+
+    pub fn links(&self) -> Result<Vec<Link>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT l.tracker_id, l.key, l.project_id, p.name, p.root, l.filter FROM links l \
+             JOIN projects p ON p.id = l.project_id ORDER BY l.tracker_id, l.key",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Link {
+                tracker_id: r.get(0)?,
+                key: r.get(1)?,
+                project_id: r.get(2)?,
+                project: r.get(3)?,
+                root: r.get(4)?,
+                filter: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // With prune, issues the tracker no longer returns leave the cache.
+    pub fn put_issues(
+        &self,
+        tracker_id: i64,
+        project_key: &str,
+        issues: &[Issue],
+        prune: bool,
+    ) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let done = self.write_issues(tracker_id, project_key, issues, prune);
+        self.conn
+            .execute_batch(if done.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        done
+    }
+
+    fn write_issues(
+        &self,
+        tracker_id: i64,
+        project_key: &str,
+        issues: &[Issue],
+        prune: bool,
+    ) -> Result<()> {
+        let t = now();
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO issues (tracker_id, key, project_key, title, status, category, kind, \
+             assignee, priority, url, position, seen_at, done_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+             CASE WHEN ?6 = 'done' THEN ?12 ELSE 0 END) \
+             ON CONFLICT (tracker_id, key) DO UPDATE SET title = ?4, status = ?5, kind = ?7, \
+             assignee = ?8, priority = ?9, url = ?10, seen_at = ?12, \
+             position = CASE WHEN ?13 THEN ?11 ELSE position END, \
+             done_at = CASE WHEN ?6 != 'done' THEN 0 WHEN category = 'done' THEN done_at ELSE ?12 END, \
+             category = ?6",
+        )?;
+        for (i, issue) in issues.iter().enumerate() {
+            stmt.execute(params![
+                tracker_id,
+                issue.key,
+                issue.project_key,
+                issue.title,
+                issue.status,
+                issue.category,
+                issue.kind,
+                issue.assignee,
+                issue.priority,
+                issue.url,
+                i as i64,
+                t,
+                prune
+            ])?;
+        }
+        if !prune {
+            return Ok(());
+        }
+        self.conn.execute(
+            "DELETE FROM issues WHERE tracker_id = ?1 AND project_key = ?2 AND seen_at < ?3",
+            params![tracker_id, project_key, t],
+        )?;
+        Ok(())
+    }
+
+    pub fn issues(&self, project_id: Option<i64>) -> Result<Vec<IssueRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.tracker_id, i.key, i.project_key, i.title, i.status, i.category, i.kind, \
+             i.assignee, i.priority, i.url, p.name, p.root, i.done_at, l.project_id FROM issues i \
+             JOIN links l ON l.tracker_id = i.tracker_id AND l.key = i.project_key \
+             JOIN projects p ON p.id = l.project_id ORDER BY p.name, i.position",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(13)?,
+                IssueRow {
+                    tracker_id: r.get(0)?,
+                    issue: Issue {
+                        key: r.get(1)?,
+                        project_key: r.get(2)?,
+                        title: r.get(3)?,
+                        status: r.get(4)?,
+                        category: r.get(5)?,
+                        kind: r.get(6)?,
+                        assignee: r.get(7)?,
+                        priority: r.get(8)?,
+                        url: r.get(9)?,
+                    },
+                    project: r.get(10)?,
+                    root: r.get(11)?,
+                    done_at: r.get(12)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (owner, issue) = row?;
+            if project_id.is_none_or(|id| id == owner) {
+                out.push(issue);
+            }
+        }
+        Ok(out)
     }
 
     pub fn event(&self, worker_id: i64, kind: &str, detail: &str) -> Result<()> {
@@ -429,5 +662,7 @@ fn worker_from(r: &Row) -> rusqlite::Result<Worker> {
         updated_at: r.get(23)?,
         activity: r.get(24)?,
         note: r.get(25)?,
+        task: r.get(26)?,
+        tracker_id: r.get(27)?,
     })
 }

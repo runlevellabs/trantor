@@ -7,6 +7,8 @@ mod hook;
 mod mux;
 mod project;
 mod store;
+mod task;
+mod tracker;
 mod util;
 mod worker;
 
@@ -93,6 +95,32 @@ enum Cmd {
     },
     /// Print the project's state directory
     Dir,
+    /// Connect a ticket tracker
+    Tracker {
+        #[command(subcommand)]
+        cmd: TrackerCmd,
+    },
+    /// Map a tracker project key (such as KAN) to this repository
+    Link {
+        key: String,
+        /// Extra filter in the tracker's query language; '' for none
+        #[arg(long, value_name = "QUERY")]
+        jql: Option<String>,
+        #[arg(long, value_name = "ID")]
+        tracker: Option<i64>,
+    },
+    /// Refresh the cached issues from every tracker now
+    Sync,
+    /// List cached issues
+    Issues {
+        /// Every project, not only this one
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a worker on a ticket: worktree, branch, In Progress, spec from the ticket
+    Start(StartArgs),
     /// Show every worker in every project, live
     Board,
     /// Open the board beside this pane
@@ -105,6 +133,47 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DaemonCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum TrackerCmd {
+    /// Add or update a tracker; the token is read from the keychain
+    Add {
+        /// jira
+        kind: String,
+        #[arg(long, value_name = "URL")]
+        site: String,
+        /// The login the token belongs to
+        #[arg(long)]
+        account: String,
+        /// Keychain service that holds the token
+        #[arg(long, value_name = "SERVICE")]
+        keychain: Option<String>,
+    },
+    Ls,
+}
+
+#[derive(Args)]
+struct StartArgs {
+    /// Ticket key, such as KAN-12
+    key: String,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long, value_name = "MODE")]
+    permission: Option<String>,
+    #[arg(long, value_name = "CMD")]
+    command: Option<String>,
+    #[arg(long)]
+    session: Option<String>,
+    #[arg(long, value_name = "D", default_value = "4m")]
+    quiet: String,
+    /// Leave the ticket's status alone
+    #[arg(long)]
+    keep_status: bool,
 }
 
 #[derive(Subcommand)]
@@ -238,8 +307,11 @@ fn run() -> Result<u8> {
                 permission: a.permission,
                 command: a.command,
                 spec: a.spec,
+                spec_text: None,
                 cwd: a.cwd,
                 worktree: a.worktree,
+                branch: None,
+                task: None,
                 env: a.env,
                 session: a.session,
             },
@@ -312,6 +384,45 @@ fn run() -> Result<u8> {
             state_days,
         } => cleanup::clean(store, &ctx.project()?, dry_run, state_days)?,
         Cmd::Dir => println!("{}", ctx.project()?.dir().display()),
+        Cmd::Tracker { cmd } => match cmd {
+            TrackerCmd::Add {
+                kind,
+                site,
+                account,
+                keychain,
+            } => task::add(
+                store,
+                tracker::Account {
+                    secret: keychain.unwrap_or_else(|| format!("cogitor-{kind}")),
+                    site: site.trim_end_matches('/').to_string(),
+                    kind,
+                    account,
+                },
+            )?,
+            TrackerCmd::Ls => task::list(store)?,
+        },
+        Cmd::Link { key, jql, tracker } => {
+            task::link(store, &ctx.project()?, &key.to_uppercase(), jql, tracker)?
+        }
+        Cmd::Sync => println!("{} issue(s) cached", task::sync(store)?),
+        Cmd::Issues { all, json } => {
+            let project = if all { None } else { ctx.known()? };
+            task::issues(store, project.as_ref(), json)?;
+        }
+        Cmd::Start(a) => task::start(
+            store,
+            &a.key,
+            task::StartOpts {
+                quiet: util::parse_duration(&a.quiet)?,
+                provider: a.provider,
+                model: a.model,
+                effort: a.effort,
+                permission: a.permission,
+                command: a.command,
+                session: a.session,
+                keep_status: a.keep_status,
+            },
+        )?,
         Cmd::Board => board::run()?,
         Cmd::Up => worker::up()?,
         Cmd::Daemon { .. } | Cmd::Hook => unreachable!(),

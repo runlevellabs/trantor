@@ -1,0 +1,240 @@
+use std::env;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::util::{run, which};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Issue {
+    pub key: String,
+    pub project_key: String,
+    pub title: String,
+    pub status: String,
+    pub category: String,
+    pub kind: String,
+    pub assignee: String,
+    pub priority: String,
+    pub url: String,
+}
+
+pub struct Detail {
+    pub issue: Issue,
+    pub description: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Stage {
+    Doing,
+}
+
+pub struct Account {
+    pub kind: String,
+    pub site: String,
+    pub account: String,
+    pub secret: String,
+}
+
+pub trait Tracker {
+    fn whoami(&self) -> Result<String>;
+    fn search(&self, project_key: &str, filter: &str) -> Result<Vec<Issue>>;
+    fn get(&self, key: &str) -> Result<Detail>;
+    // Returns the new status name, or None when the workflow has no such step.
+    fn advance(&self, key: &str, to: Stage) -> Result<Option<String>>;
+}
+
+pub fn open(a: &Account) -> Result<Box<dyn Tracker>> {
+    match a.kind.as_str() {
+        "jira" => Ok(Box::new(Jira::new(a)?)),
+        other => bail!("unknown tracker kind: {other}"),
+    }
+}
+
+fn secret(service: &str, account: &str) -> Result<String> {
+    if let Ok(token) = env::var("COGITOR_TRACKER_TOKEN") {
+        return Ok(token);
+    }
+    let mut cmd = if which("security").is_some() {
+        let mut c = Command::new("security");
+        c.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+        c
+    } else if which("secret-tool").is_some() {
+        let mut c = Command::new("secret-tool");
+        c.args(["lookup", "service", service, "account", account]);
+        c
+    } else {
+        bail!("no keychain found; set COGITOR_TRACKER_TOKEN");
+    };
+    let token = run(&mut cmd)
+        .with_context(|| format!("no keychain entry for service {service}, account {account}"))?;
+    Ok(token.trim().to_string())
+}
+
+fn base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+struct Jira {
+    site: String,
+    auth: String,
+    agent: ureq::Agent,
+}
+
+impl Jira {
+    fn new(a: &Account) -> Result<Jira> {
+        let token = secret(&a.secret, &a.account)?;
+        Ok(Jira {
+            site: a.site.trim_end_matches('/').to_string(),
+            auth: format!("Basic {}", base64(format!("{}:{token}", a.account).as_bytes())),
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(20)))
+                .http_status_as_error(false)
+                .build()
+                .into(),
+        })
+    }
+
+    fn call(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value> {
+        let url = format!("{}/rest/api/2/{path}", self.site);
+        let mut response = match body {
+            Some(body) => self
+                .agent
+                .post(&url)
+                .header("Authorization", &self.auth)
+                .header("Accept", "application/json")
+                .send_json(&body),
+            None => {
+                let mut request = self
+                    .agent
+                    .get(&url)
+                    .header("Authorization", &self.auth)
+                    .header("Accept", "application/json");
+                for (k, v) in query {
+                    request = request.query(k, v);
+                }
+                request.call()
+            }
+        }
+        .with_context(|| format!("could not reach {}", self.site))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            let hint = match status {
+                401 => "; check the account and the token in the keychain",
+                403 => "; the account may not have access",
+                _ => "",
+            };
+            let detail: String = text.chars().take(200).collect();
+            bail!("Jira answered {status} to {method} {path}{hint} {detail}");
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    fn issue(&self, v: &Value) -> Issue {
+        let f = &v["fields"];
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let key = text(&v["key"]);
+        Issue {
+            project_key: key.split('-').next().unwrap_or_default().to_string(),
+            title: text(&f["summary"]),
+            status: text(&f["status"]["name"]),
+            category: match f["status"]["statusCategory"]["key"].as_str() {
+                Some("done") => "done",
+                Some("indeterminate") => "doing",
+                _ => "todo",
+            }
+            .to_string(),
+            kind: text(&f["issuetype"]["name"]),
+            assignee: text(&f["assignee"]["displayName"]),
+            priority: text(&f["priority"]["name"]),
+            url: format!("{}/browse/{key}", self.site),
+            key,
+        }
+    }
+}
+
+const FIELDS: &str = "summary,status,issuetype,assignee,priority";
+
+impl Tracker for Jira {
+    fn whoami(&self) -> Result<String> {
+        let me = self.call("GET", "myself", &[], None)?;
+        Ok(me["displayName"].as_str().unwrap_or("unknown").to_string())
+    }
+
+    fn search(&self, project_key: &str, filter: &str) -> Result<Vec<Issue>> {
+        let scope = if filter.is_empty() {
+            String::new()
+        } else {
+            format!(" AND ({filter})")
+        };
+        let base = format!(
+            "project = \"{project_key}\" AND (statusCategory != Done OR updated >= -2d){scope}"
+        );
+        // Rank is the board order, but a project without a board has no Rank field.
+        let mut found = Err(anyhow::anyhow!("no search ran"));
+        for order in ["Rank ASC", "updated DESC"] {
+            let jql = format!("{base} ORDER BY {order}");
+            found = self.call(
+                "GET",
+                "search/jql",
+                &[("jql", &jql), ("fields", FIELDS), ("maxResults", "200")],
+                None,
+            );
+            if found.is_ok() {
+                break;
+            }
+        }
+        let found = found?;
+        Ok(found["issues"]
+            .as_array()
+            .map(|issues| issues.iter().map(|v| self.issue(v)).collect())
+            .unwrap_or_default())
+    }
+
+    fn get(&self, key: &str) -> Result<Detail> {
+        let fields = format!("{FIELDS},description");
+        let v = self.call("GET", &format!("issue/{key}"), &[("fields", &fields)], None)?;
+        Ok(Detail {
+            issue: self.issue(&v),
+            description: v["fields"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
+    fn advance(&self, key: &str, to: Stage) -> Result<Option<String>> {
+        let path = format!("issue/{key}/transitions");
+        let listed = self.call("GET", &path, &[], None)?;
+        let steps = listed["transitions"].as_array().cloned().unwrap_or_default();
+        let name = |t: &Value| t["to"]["name"].as_str().unwrap_or_default().to_lowercase();
+        let doing = |t: &Value| t["to"]["statusCategory"]["key"] == "indeterminate";
+        let step = match to {
+            Stage::Doing => steps
+                .iter()
+                .find(|t| name(t) == "in progress")
+                .or_else(|| steps.iter().find(|t| doing(t) && !name(t).contains("review"))),
+        };
+        let Some(step) = step else {
+            return Ok(None);
+        };
+        self.call("POST", &path, &[], Some(json!({ "transition": { "id": step["id"] } })))?;
+        Ok(Some(step["to"]["name"].as_str().unwrap_or_default().to_string()))
+    }
+}

@@ -118,8 +118,11 @@ pub struct SpawnOpts {
     pub permission: Option<String>,
     pub command: Option<String>,
     pub spec: Option<PathBuf>,
+    pub spec_text: Option<String>,
     pub cwd: Option<PathBuf>,
     pub worktree: bool,
+    pub branch: Option<String>,
+    pub task: Option<(i64, String)>,
     pub env: Vec<String>,
     pub session: Option<String>,
     pub quiet: i64,
@@ -192,7 +195,10 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
             .filter(|d| d.is_dir())
             .with_context(|| format!("no such directory: {}", dir.display()))?
     };
-    let spec_text = read_spec(o.spec.as_deref())?;
+    let spec_text = match o.spec_text.clone() {
+        Some(text) => text,
+        None => read_spec(o.spec.as_deref())?,
+    };
     let launch = agent::launch(&agent::Request {
         provider: o.provider.as_deref(),
         model: o.model.as_deref(),
@@ -208,13 +214,20 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
 
     let mut branch = String::new();
     if o.worktree {
-        branch = format!("cogitor/{id}");
+        branch = o.branch.clone().unwrap_or_else(|| format!("cogitor/{id}"));
         fs::create_dir_all(project.dir().join("worktrees"))?;
-        git(
-            &project.root,
-            &["worktree", "add", "-b", &branch, &cwd.to_string_lossy()],
-        )
-        .with_context(|| format!("could not create the worktree for {id}"))?;
+        let path = cwd.to_string_lossy();
+        let head = format!("refs/heads/{branch}");
+        // A task restarted after its worker closed picks up the worktree or
+        // the branch it left behind.
+        if !cwd.exists() {
+            if crate::git::ok(&project.root, &["show-ref", "-q", "--verify", &head]) {
+                git(&project.root, &["worktree", "add", &path, &branch])
+            } else {
+                git(&project.root, &["worktree", "add", "-b", &branch, &path])
+            }
+            .with_context(|| format!("could not create the worktree for {id}"))?;
+        }
     }
 
     fs::create_dir_all(&wdir)?;
@@ -266,6 +279,8 @@ pub fn spawn(store: &Store, project: &Project, o: SpawnOpts) -> Result<()> {
         pane: &pane,
         quiet_secs: o.quiet,
         env: &env_json,
+        task: o.task.as_ref().map(|t| t.1.as_str()).unwrap_or_default(),
+        tracker_id: o.task.as_ref().map(|t| t.0).unwrap_or(0),
     })?;
     store.event(row, "spawned", "")?;
 

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -14,10 +14,12 @@ use anyhow::{Context, Result};
 use crate::mux::{self, PaneState};
 use crate::store::{self, Store, Worker};
 use crate::util::{age, mtime, now};
+use crate::task;
 use crate::worker;
 
 const TICK: Duration = Duration::from_millis(500);
 const SLOW_EVERY: u64 = 10;
+const TRACK_EVERY: Duration = Duration::from_secs(60);
 
 fn lock_path() -> PathBuf {
     store::home().join("daemon.lock")
@@ -99,6 +101,7 @@ pub fn run() -> Result<()> {
     lock.flush()?;
 
     let store = Store::open()?;
+    thread::spawn(track);
     let exe = env::current_exe().ok();
     let built = exe.as_deref().and_then(mtime);
     let mut n: u64 = 0;
@@ -120,6 +123,20 @@ pub fn run() -> Result<()> {
         }
         n += 1;
         sleep(TICK);
+    }
+}
+
+// Tracker calls go over the network, so they get their own thread and store
+// connection; a slow tracker must not delay worker events.
+fn track() {
+    let Ok(store) = Store::open() else {
+        return;
+    };
+    loop {
+        if let Err(e) = task::sync(&store).and_then(|_| task::close_out(&store)) {
+            eprintln!("{} tracker: {e:#}", now());
+        }
+        sleep(TRACK_EVERY);
     }
 }
 

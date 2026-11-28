@@ -1,0 +1,287 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+
+use crate::git::git;
+use crate::project::Project;
+use crate::store::{IssueRow, Link, Store, Worker};
+use crate::tracker::{self, Account, Detail, Stage};
+use crate::util::table;
+use crate::worker::{self, SpawnOpts};
+
+pub const DEFAULT_FILTER: &str = "assignee in (currentUser(), EMPTY)";
+
+pub fn add(store: &Store, account: Account) -> Result<()> {
+    let name = tracker::open(&account)?.whoami()?;
+    let id = store.tracker_upsert(&account)?;
+    println!("tracker {id}: {} {} as {name}", account.kind, account.site);
+    println!("next: cogitor link KEY, from the repository that project's tickets belong to");
+    Ok(())
+}
+
+pub fn list(store: &Store) -> Result<()> {
+    let trackers = store.trackers()?;
+    if trackers.is_empty() {
+        println!("no trackers yet; add one with: cogitor tracker add jira --site URL --account EMAIL");
+        return Ok(());
+    }
+    let links = store.links()?;
+    let mut rows = vec![vec![
+        "ID".to_string(),
+        "KIND".into(),
+        "SITE".into(),
+        "ACCOUNT".into(),
+        "LINKS".into(),
+    ]];
+    for t in &trackers {
+        let linked: Vec<String> = links
+            .iter()
+            .filter(|l| l.tracker_id == t.id)
+            .map(|l| format!("{}={}", l.key, l.project))
+            .collect();
+        rows.push(vec![
+            t.id.to_string(),
+            t.account.kind.clone(),
+            t.account.site.clone(),
+            t.account.account.clone(),
+            linked.join(" "),
+        ]);
+    }
+    table(&rows);
+    Ok(())
+}
+
+pub fn link(
+    store: &Store,
+    project: &Project,
+    key: &str,
+    filter: Option<String>,
+    tracker_id: Option<i64>,
+) -> Result<()> {
+    let trackers = store.trackers()?;
+    let id = match (tracker_id, trackers.as_slice()) {
+        (Some(id), _) if trackers.iter().any(|t| t.id == id) => id,
+        (Some(id), _) => bail!("no tracker {id}; see: cogitor tracker ls"),
+        (None, [only]) => only.id,
+        (None, []) => bail!("no trackers yet; add one with: cogitor tracker add"),
+        (None, _) => bail!("several trackers exist; pass --tracker ID (see: cogitor tracker ls)"),
+    };
+    let filter = filter.unwrap_or_else(|| DEFAULT_FILTER.to_string());
+    store.link_set(id, key, project.id, &filter)?;
+    println!("linked {key} to {}", project.root.display());
+    let n = sync(store)?;
+    println!("{n} issue(s) cached");
+    Ok(())
+}
+
+pub fn sync(store: &Store) -> Result<usize> {
+    let links = store.links()?;
+    let mut count = 0;
+    let mut failed = Vec::new();
+    for t in store.trackers()? {
+        let mine: Vec<&Link> = links.iter().filter(|l| l.tracker_id == t.id).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let client = match tracker::open(&t.account) {
+            Ok(client) => client,
+            Err(e) => {
+                failed.push(format!("{}: {e:#}", t.account.site));
+                continue;
+            }
+        };
+        for l in mine {
+            match client.search(&l.key, &l.filter) {
+                Ok(issues) => {
+                    count += issues.len();
+                    store.put_issues(t.id, &l.key, &issues, true)?;
+                }
+                Err(e) => failed.push(format!("{}: {e:#}", l.key)),
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!("sync failed for {}", failed.join("; "));
+    }
+    Ok(count)
+}
+
+pub fn worker_for<'a>(workers: &'a [Worker], issue: &IssueRow) -> Option<&'a Worker> {
+    let mut mine = workers
+        .iter()
+        .filter(|w| w.tracker_id == issue.tracker_id && w.task == issue.issue.key);
+    let first = mine.next()?;
+    Some(mine.find(|w| w.status != "closed").unwrap_or(first))
+}
+
+pub fn issues(store: &Store, project: Option<&Project>, json: bool) -> Result<()> {
+    let issues = store.issues(project.map(|p| p.id))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&issues)?);
+        return Ok(());
+    }
+    if issues.is_empty() {
+        println!("no issues cached; link a project with: cogitor link KEY");
+        return Ok(());
+    }
+    let workers = store.workers(None)?;
+    let mut rows = vec![vec![
+        "KEY".to_string(),
+        "STATUS".into(),
+        "WORKER".into(),
+        "PROJECT".into(),
+        "TITLE".into(),
+    ]];
+    for i in &issues {
+        rows.push(vec![
+            i.issue.key.clone(),
+            i.issue.status.clone(),
+            worker_for(&workers, i).map(|w| w.state()).unwrap_or_else(|| "-".into()),
+            i.project.clone(),
+            i.issue.title.clone(),
+        ]);
+    }
+    table(&rows);
+    Ok(())
+}
+
+fn spec(d: &Detail, project: &Project, branch: &str) -> String {
+    let i = &d.issue;
+    let description = match d.description.trim() {
+        "" => "(the ticket has no description)",
+        text => text,
+    };
+    format!(
+        "TASK: {key}: {title}\n\n\
+         TICKET: {url}\n\
+         TYPE: {kind}\n\n\
+         DESCRIPTION (the ticket's own text):\n{description}\n\n\
+         CONTEXT: You are in a git worktree of {project} on branch `{branch}`. Read the \
+         project's AGENTS.md or CLAUDE.md first and follow it.\n\
+         SCOPE: This repository. Change only what the ticket needs.\n\
+         SUCCESS CRITERIA: The ticket is satisfied and the project's own checks pass. Name \
+         the checks you ran in the report.\n\
+         CONSTRAINTS: Commit your work on this branch; start each commit subject with \
+         \"{key}\". Do not push and do not open a pull request. Surgical changes; match the \
+         existing style; no new dependencies unless the ticket asks for one.\n",
+        key = i.key,
+        title = i.title,
+        url = i.url,
+        kind = i.kind,
+        project = project.name,
+    )
+}
+
+pub struct StartOpts {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: Option<String>,
+    pub command: Option<String>,
+    pub session: Option<String>,
+    pub quiet: i64,
+    pub keep_status: bool,
+}
+
+pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
+    let key = key.to_uppercase();
+    let prefix = key.split('-').next().unwrap_or_default();
+    let link = store
+        .links()?
+        .into_iter()
+        .find(|l| l.key == prefix)
+        .with_context(|| format!("no project is linked to {prefix}; run: cogitor link {prefix}"))?;
+    let project = Project {
+        id: link.project_id,
+        root: PathBuf::from(&link.root),
+        name: link.project.clone(),
+        session: String::new(),
+    };
+    let id = key.to_lowercase();
+    if let Some(w) = store.worker(project.id, &id)? {
+        if w.status != "closed" {
+            worker::focus(&w)?;
+            println!("{key} already has a worker ({}); jumped to its tab", w.state());
+            return Ok(());
+        }
+        store.archive(w.id)?;
+    }
+
+    let account = store
+        .trackers()?
+        .into_iter()
+        .find(|t| t.id == link.tracker_id)
+        .context("the link's tracker is gone")?
+        .account;
+    let client = tracker::open(&account)?;
+    let detail = client.get(&key)?;
+    let branch = format!("cogitor/{key}");
+    worker::spawn(
+        store,
+        &project,
+        SpawnOpts {
+            id,
+            provider: o.provider,
+            model: o.model,
+            effort: o.effort,
+            permission: o.permission,
+            command: o.command,
+            spec: None,
+            spec_text: Some(spec(&detail, &project, &branch)),
+            cwd: None,
+            worktree: true,
+            branch: Some(branch),
+            task: Some((link.tracker_id, key.clone())),
+            env: Vec::new(),
+            session: o.session,
+            quiet: o.quiet,
+        },
+    )?;
+
+    let mut issue = detail.issue;
+    if !o.keep_status && issue.category == "todo" {
+        match client.advance(&key, Stage::Doing) {
+            Ok(Some(status)) => {
+                println!("{key} moved to {status}");
+                issue.status = status;
+                issue.category = "doing".into();
+            }
+            Ok(None) => println!("{key} left in {}: its workflow has no in-progress step from here", issue.status),
+            Err(e) => println!("{key} left in {}: {e:#}", issue.status),
+        }
+    }
+    store.put_issues(link.tracker_id, prefix, &[issue], false)?;
+    Ok(())
+}
+
+// A ticket that reached Done closes its worker and cleans up. Uncommitted
+// work is never closed over: the worker stays and says why.
+pub fn close_out(store: &Store) -> Result<()> {
+    let issues = store.issues(None)?;
+    for w in store.workers(None)? {
+        if w.task.is_empty() || w.status == "closed" {
+            continue;
+        }
+        let done = issues.iter().any(|i| {
+            i.tracker_id == w.tracker_id && i.issue.key == w.task && i.issue.category == "done"
+        });
+        if !done {
+            continue;
+        }
+        let dirty = git(std::path::Path::new(&w.cwd), &["status", "--porcelain"])
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if dirty {
+            let note = format!("{} is done, but uncommitted work is here", w.task);
+            if w.note != note {
+                store.update(w.id, &[("note", &note)])?;
+            }
+            continue;
+        }
+        println!("{} is done; closing {}/{}", w.task, w.project, w.name);
+        if let Err(e) = worker::close(store, std::slice::from_ref(&w), false) {
+            eprintln!("{}/{}: {e:#}", w.project, w.name);
+        }
+    }
+    Ok(())
+}

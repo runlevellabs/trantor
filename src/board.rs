@@ -8,19 +8,23 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Alignment, Constraint, Layout};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::mux;
-use crate::store::{Store, Worker};
-use crate::util::{age, now};
+use crate::store::{IssueRow, Store, Worker};
+use crate::task::worker_for;
+use crate::util::{age, now, which};
 use crate::worker::report_path;
 
-const GROUPS: [&str; 4] = ["Needs you", "Working", "Done", "Closed"];
+const WORKER_GROUPS: [&str; 4] = ["Needs you", "Working", "Done", "Closed"];
+const ISSUE_GROUPS: [&str; 3] = ["In progress", "Up next", "Done"];
 const CLOSED_FOR: i64 = 86400;
+const DIM: Style = Style::new().fg(Color::DarkGray);
+const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 
 enum Msg {
     Preview(i64, String),
@@ -33,16 +37,20 @@ enum Mode {
     Close,
 }
 
-enum Row {
-    Head(usize, usize),
-    Item(usize),
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Workers,
+    Issues,
 }
 
 struct Board {
     store: Store,
+    view: View,
+    everyone: Vec<Worker>,
     workers: Vec<Worker>,
-    rows: Vec<Row>,
-    selected: Option<i64>,
+    issues: Vec<IssueRow>,
+    worker_at: Option<i64>,
+    issue_at: Option<String>,
     show_closed: bool,
     version: i64,
     preview: (i64, String),
@@ -52,7 +60,7 @@ struct Board {
     tx: Sender<Msg>,
 }
 
-fn group(w: &Worker) -> usize {
+fn worker_group(w: &Worker) -> usize {
     match w.state().as_str() {
         "working" => 1,
         "done" => 2,
@@ -61,12 +69,20 @@ fn group(w: &Worker) -> usize {
     }
 }
 
+fn issue_group(i: &IssueRow) -> usize {
+    match i.issue.category.as_str() {
+        "doing" => 0,
+        "done" => 2,
+        _ => 1,
+    }
+}
+
 fn color(state: &str) -> Color {
     match state {
         "working" => Color::Cyan,
         "done" => Color::Green,
         "dead" => Color::Red,
-        "closed" => Color::DarkGray,
+        "closed" | "" => Color::DarkGray,
         _ => Color::Yellow,
     }
 }
@@ -80,55 +96,69 @@ fn clip(s: &str, width: usize) -> String {
     out
 }
 
+fn issue_id(i: &IssueRow) -> String {
+    format!("{}:{}", i.tracker_id, i.issue.key)
+}
+
+// Keeps the cursor where it was when the row under it goes away.
+fn keep<T, K: PartialEq>(old: &[T], new: &[T], at: &Option<K>, id: impl Fn(&T) -> K) -> Option<K> {
+    if let Some(at) = at
+        && new.iter().any(|x| id(x) == *at)
+    {
+        return Some(id(new.iter().find(|x| id(x) == *at)?));
+    }
+    let was = at
+        .as_ref()
+        .and_then(|at| old.iter().position(|x| id(x) == *at))
+        .unwrap_or(0);
+    new.get(was.min(new.len().saturating_sub(1))).map(id)
+}
+
 impl Board {
     fn reload(&mut self) -> Result<()> {
         let t = now();
+        self.everyone = self.store.workers(None)?;
         let mut workers: Vec<Worker> = self
-            .store
-            .workers(None)?
-            .into_iter()
+            .everyone
+            .iter()
             .filter(|w| {
                 w.status != "closed" || (self.show_closed && t - w.updated_at < CLOSED_FOR)
             })
+            .cloned()
             .collect();
-        workers.sort_by_key(|w| (group(w), -w.updated_at));
-        self.rows.clear();
-        for (i, w) in workers.iter().enumerate() {
-            let g = group(w);
-            if i == 0 || group(&workers[i - 1]) != g {
-                let count = workers.iter().filter(|o| group(o) == g).count();
-                self.rows.push(Row::Head(g, count));
-            }
-            self.rows.push(Row::Item(i));
-        }
-        if !workers.iter().any(|w| Some(w.id) == self.selected) {
-            let was = self
-                .workers
-                .iter()
-                .position(|w| Some(w.id) == self.selected)
-                .unwrap_or(0);
-            self.selected = workers
-                .get(was.min(workers.len().saturating_sub(1)))
-                .map(|w| w.id);
-        }
+        workers.sort_by_key(|w| (worker_group(w), -w.updated_at));
+        self.worker_at = keep(&self.workers, &workers, &self.worker_at, |w| w.id);
         self.workers = workers;
+
+        let mut issues = self.store.issues(None)?;
+        issues.sort_by_key(issue_group);
+        self.issue_at = keep(&self.issues, &issues, &self.issue_at, issue_id);
+        self.issues = issues;
         self.retarget();
         Ok(())
     }
 
-    fn current(&self) -> Option<&Worker> {
-        self.workers.iter().find(|w| Some(w.id) == self.selected)
+    fn issue(&self) -> Option<&IssueRow> {
+        let at = self.issue_at.as_ref()?;
+        self.issues.iter().find(|i| issue_id(i) == *at)
+    }
+
+    fn subject(&self) -> Option<&Worker> {
+        match self.view {
+            View::Workers => self.workers.iter().find(|w| Some(w.id) == self.worker_at),
+            View::Issues => worker_for(&self.everyone, self.issue()?),
+        }
     }
 
     // A live screen is worth watching only while the worker runs; once it has
     // reported, the report says more than the screen does.
     fn retarget(&mut self) {
-        let current = self.current().cloned();
-        let live = current
+        let subject = self.subject().cloned();
+        let live = subject
             .as_ref()
             .filter(|w| matches!(w.status.as_str(), "working" | "dead"))
             .cloned();
-        if let Some(w) = current.as_ref().filter(|_| live.is_none()) {
+        if let Some(w) = subject.as_ref().filter(|_| live.is_none()) {
             let text = fs::read_to_string(report_path(w)).unwrap_or_default();
             self.preview = (w.id, text);
         }
@@ -136,34 +166,35 @@ impl Board {
     }
 
     fn step(&mut self, delta: isize) {
-        let Some(at) = self
-            .workers
-            .iter()
-            .position(|w| Some(w.id) == self.selected)
-        else {
-            return;
-        };
-        let last = self.workers.len() as isize - 1;
-        let next = (at as isize + delta).clamp(0, last) as usize;
-        self.selected = Some(self.workers[next].id);
+        fn moved<T, K: PartialEq>(rows: &[T], at: &Option<K>, delta: isize, id: impl Fn(&T) -> K) -> Option<K> {
+            let here = rows.iter().position(|x| Some(id(x)) == *at)?;
+            let last = rows.len() as isize - 1;
+            Some(id(&rows[(here as isize + delta).clamp(0, last) as usize]))
+        }
+        match self.view {
+            View::Workers => {
+                if let Some(next) = moved(&self.workers, &self.worker_at, delta, |w| w.id) {
+                    self.worker_at = Some(next);
+                }
+            }
+            View::Issues => {
+                if let Some(next) = moved(&self.issues, &self.issue_at, delta, issue_id) {
+                    self.issue_at = Some(next);
+                }
+            }
+        }
         self.retarget();
     }
 
-    fn act(&mut self, verb: &str, extra: Option<String>) {
-        let Some(w) = self.current() else {
-            return;
-        };
-        let mut args = vec![
-            "--project".to_string(),
-            w.root.clone(),
-            verb.to_string(),
-            w.name.clone(),
-        ];
-        args.extend(extra);
-        self.flash = format!("{verb} {}…", w.name);
+    fn run(&mut self, label: String, program: Option<String>, args: Vec<String>) {
+        self.flash = format!("{label}…");
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let text = match env::current_exe().and_then(|exe| Command::new(exe).args(args).output()) {
+            let program = match program {
+                Some(p) => Ok(p.into()),
+                None => env::current_exe(),
+            };
+            let text = match program.and_then(|p| Command::new(p).args(args).output()) {
                 Ok(out) => {
                     let all = [out.stdout, out.stderr].concat();
                     String::from_utf8_lossy(&all)
@@ -179,6 +210,37 @@ impl Board {
         });
     }
 
+    fn act(&mut self, verb: &str, extra: Option<String>) {
+        let Some(w) = self.subject() else {
+            return;
+        };
+        let mut args = vec![
+            "--project".to_string(),
+            w.root.clone(),
+            verb.to_string(),
+            w.name.clone(),
+        ];
+        args.extend(extra);
+        self.run(format!("{verb} {}", w.name), None, args);
+    }
+
+    fn enter(&mut self) {
+        match (self.view, self.issue().map(|i| i.issue.key.clone())) {
+            (View::Issues, Some(key)) => {
+                self.run(format!("start {key}"), None, vec!["start".into(), key]);
+            }
+            _ => self.act("focus", None),
+        }
+    }
+
+    fn open_ticket(&mut self) {
+        let Some(url) = self.issue().map(|i| i.issue.url.clone()) else {
+            return;
+        };
+        let opener = if which("open").is_some() { "open" } else { "xdg-open" };
+        self.run("open ticket".into(), Some(opener.into()), vec![url]);
+    }
+
     fn key(&mut self, k: KeyEvent) -> Result<bool> {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             return Ok(true);
@@ -186,15 +248,27 @@ impl Board {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => match k.code {
                 KeyCode::Char('q') => return Ok(true),
+                KeyCode::Char('1') => self.view = View::Workers,
+                KeyCode::Char('2') => self.view = View::Issues,
+                KeyCode::Tab => {
+                    self.view = match self.view {
+                        View::Workers => View::Issues,
+                        View::Issues => View::Workers,
+                    }
+                }
                 KeyCode::Char('j') | KeyCode::Down => self.step(1),
                 KeyCode::Char('k') | KeyCode::Up => self.step(-1),
                 KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN / 2),
                 KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX / 2),
-                KeyCode::Enter => self.act("focus", None),
-                KeyCode::Char('t') if self.current().is_some() => {
+                KeyCode::Enter => self.enter(),
+                KeyCode::Char('o') if self.view == View::Issues => self.open_ticket(),
+                KeyCode::Char('s') if self.view == View::Issues => {
+                    self.run("sync".into(), None, vec!["sync".into()])
+                }
+                KeyCode::Char('t') if self.subject().is_some() => {
                     self.mode = Mode::Tell(String::new())
                 }
-                KeyCode::Char('x') if self.current().is_some() => self.mode = Mode::Close,
+                KeyCode::Char('x') if self.subject().is_some() => self.mode = Mode::Close,
                 KeyCode::Char('a') => {
                     self.show_closed = !self.show_closed;
                     self.reload()?;
@@ -221,12 +295,118 @@ impl Board {
                 }
             }
         }
+        self.retarget();
         Ok(false)
     }
 
+    fn worker_lines(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+        let mut lines = Vec::new();
+        let mut at = 0;
+        if self.workers.is_empty() {
+            lines.push(Line::styled(
+                "  no workers yet; start one with: cogitor spawn ID --spec FILE",
+                DIM,
+            ));
+            return (lines, at);
+        }
+        let many = self
+            .workers
+            .iter()
+            .any(|w| w.project_id != self.workers[0].project_id);
+        let widest = |get: fn(&Worker) -> usize| self.workers.iter().map(get).max().unwrap_or(0);
+        let name_w = widest(|w| w.name.chars().count());
+        let project_w = widest(|w| w.project.chars().count());
+        let model_w = widest(|w| w.model.chars().count());
+        let t = now();
+        for (i, w) in self.workers.iter().enumerate() {
+            let g = worker_group(w);
+            if i == 0 || worker_group(&self.workers[i - 1]) != g {
+                let n = self.workers.iter().filter(|o| worker_group(o) == g).count();
+                heading(&mut lines, WORKER_GROUPS[g], n);
+            }
+            let on = Some(w.id) == self.worker_at;
+            if on {
+                at = lines.len();
+            }
+            let state = w.state();
+            let mut spans = vec![Span::raw(if on { "› " } else { "  " })];
+            if many {
+                spans.push(Span::styled(format!("{:<project_w$}  ", w.project), DIM));
+            }
+            spans.push(Span::styled(
+                format!("{:<name_w$}  ", w.name),
+                if on { BOLD } else { Style::new() },
+            ));
+            spans.push(Span::styled(
+                format!("{state:<9} "),
+                Style::new().fg(color(&state)),
+            ));
+            spans.push(Span::styled(
+                format!(
+                    "{:>4}  r{:<2} {:<model_w$}  ",
+                    age(t - w.updated_at),
+                    w.round,
+                    w.model
+                ),
+                DIM,
+            ));
+            let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+            spans.push(Span::raw(clip(&w.note, width.saturating_sub(used + 1))));
+            lines.push(Line::from(spans));
+        }
+        (lines, at)
+    }
+
+    fn issue_lines(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+        let mut lines = Vec::new();
+        let mut at = 0;
+        if self.issues.is_empty() {
+            lines.push(Line::styled(
+                "  no issues yet; connect a tracker with: cogitor tracker add, then cogitor link KEY",
+                DIM,
+            ));
+            return (lines, at);
+        }
+        let widest = |get: fn(&IssueRow) -> usize| self.issues.iter().map(get).max().unwrap_or(0);
+        let key_w = widest(|i| i.issue.key.chars().count());
+        let status_w = widest(|i| i.issue.status.chars().count());
+        let project_w = widest(|i| i.project.chars().count());
+        for (n, i) in self.issues.iter().enumerate() {
+            let g = issue_group(i);
+            if n == 0 || issue_group(&self.issues[n - 1]) != g {
+                let count = self.issues.iter().filter(|o| issue_group(o) == g).count();
+                heading(&mut lines, ISSUE_GROUPS[g], count);
+            }
+            let on = Some(issue_id(i)) == self.issue_at;
+            if on {
+                at = lines.len();
+            }
+            let worker = worker_for(&self.everyone, i)
+                .map(|w| w.state())
+                .unwrap_or_default();
+            let tail = format!(
+                "  {:<status_w$}  {:<project_w$}  {worker:<9}",
+                i.issue.status, i.project
+            );
+            let room = width.saturating_sub(key_w + 5 + tail.chars().count());
+            lines.push(Line::from(vec![
+                Span::raw(if on { "› " } else { "  " }),
+                Span::styled(format!("{:<key_w$}  ", i.issue.key), DIM),
+                Span::styled(
+                    format!("{:<room$}", clip(&i.issue.title, room)),
+                    if on { BOLD } else { Style::new() },
+                ),
+                Span::styled(
+                    format!("  {:<status_w$}  {:<project_w$}  ", i.issue.status, i.project),
+                    DIM,
+                ),
+                Span::styled(format!("{worker:<9}"), Style::new().fg(color(&worker))),
+            ]));
+        }
+        (lines, at)
+    }
+
     fn draw(&self, f: &mut Frame) {
-        let dim = Style::new().fg(Color::DarkGray);
-        let bold = Style::new().add_modifier(Modifier::BOLD);
         let [head, list, preview, foot] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(3),
@@ -235,7 +415,19 @@ impl Board {
         ])
         .areas(f.area());
 
-        let count = |g: usize| self.workers.iter().filter(|w| group(w) == g).count();
+        let tab = |view: View, label: &'static str| {
+            Span::styled(label, if self.view == view { BOLD } else { DIM })
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" cogitor   ", BOLD),
+                tab(View::Workers, "1 Workers"),
+                Span::raw("   "),
+                tab(View::Issues, "2 Issues"),
+            ])),
+            head,
+        );
+        let count = |g: usize| self.workers.iter().filter(|w| worker_group(w) == g).count();
         let mut summary = vec![
             Span::styled("● ", Style::new().fg(Color::Cyan)),
             Span::raw(format!("{} working", count(1))),
@@ -252,94 +444,57 @@ impl Board {
         }
         summary.push(Span::raw(" "));
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" cogitor", bold),
-                Span::styled("  Workers", dim),
-            ])),
-            head,
-        );
-        f.render_widget(
             Paragraph::new(Line::from(summary)).alignment(Alignment::Right),
             head,
         );
 
-        let many = self
-            .workers
-            .iter()
-            .any(|w| w.project_id != self.workers[0].project_id);
-        let width = |get: fn(&Worker) -> usize| self.workers.iter().map(get).max().unwrap_or(0);
-        let name_w = width(|w| w.name.chars().count());
-        let project_w = width(|w| w.project.chars().count());
-        let model_w = width(|w| w.model.chars().count());
-        let t = now();
-        let mut lines = Vec::new();
-        let mut selected_line = 0;
-        if self.workers.is_empty() {
-            lines.push(Line::styled(
-                "  no workers yet; start one with: cogitor spawn ID --spec FILE",
-                dim,
-            ));
-        }
-        for row in &self.rows {
-            match row {
-                Row::Head(g, n) => {
-                    if !lines.is_empty() {
-                        lines.push(Line::raw(""));
-                    }
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("  {}", GROUPS[*g]), bold),
-                        Span::styled(format!(" {n}"), dim),
-                    ]));
-                }
-                Row::Item(i) => {
-                    let w = &self.workers[*i];
-                    let on = Some(w.id) == self.selected;
-                    if on {
-                        selected_line = lines.len();
-                    }
-                    let state = w.state();
-                    let mut spans = vec![Span::raw(if on { "› " } else { "  " })];
-                    if many {
-                        spans.push(Span::styled(format!("{:<project_w$}  ", w.project), dim));
-                    }
-                    spans.push(Span::styled(
-                        format!("{:<name_w$}  ", w.name),
-                        if on { bold } else { Style::new() },
-                    ));
-                    spans.push(Span::styled(
-                        format!("{state:<9} "),
-                        Style::new().fg(color(&state)),
-                    ));
-                    spans.push(Span::styled(
-                        format!(
-                            "{:>4}  r{:<2} {:<model_w$}  ",
-                            age(t - w.updated_at),
-                            w.round,
-                            w.model
-                        ),
-                        dim,
-                    ));
-                    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                    let room = (list.width as usize).saturating_sub(used + 1);
-                    spans.push(Span::raw(clip(&w.note, room)));
-                    lines.push(Line::from(spans));
-                }
-            }
-        }
-        let scroll = (selected_line + 2).saturating_sub(list.height as usize);
+        let (lines, at) = match self.view {
+            View::Workers => self.worker_lines(list.width as usize),
+            View::Issues => self.issue_lines(list.width as usize),
+        };
+        let scroll = (at + 2).saturating_sub(list.height as usize);
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), list);
 
-        let title = match self.current() {
-            Some(w) if w.branch.is_empty() => format!(" {} · {} ", w.name, w.cwd),
-            Some(w) => format!(" {} · {} ", w.name, w.branch),
-            None => String::new(),
+        self.draw_preview(f, preview);
+
+        let name = self.subject().map(|w| w.name.as_str()).unwrap_or_default();
+        let footer = match (&self.mode, self.view) {
+            (Mode::Normal, view) => Line::from(vec![
+                Span::styled(
+                    match view {
+                        View::Workers => " enter focus · t tell · x close · a closed · tab issues · q quit",
+                        View::Issues => " enter start/focus · o open · s sync · t tell · x close · tab workers · q quit",
+                    },
+                    DIM,
+                ),
+                Span::raw(format!("   {}", self.flash)),
+            ]),
+            (Mode::Tell(text), _) => Line::from(vec![
+                Span::styled(format!(" tell {name} › "), BOLD),
+                Span::raw(format!("{text}█")),
+            ]),
+            (Mode::Close, _) => Line::styled(
+                format!(" close {name} and clean up? y to confirm"),
+                Style::new().fg(Color::Yellow),
+            ),
+        };
+        f.render_widget(Paragraph::new(footer), foot);
+    }
+
+    fn draw_preview(&self, f: &mut Frame, area: Rect) {
+        let subject = self.subject();
+        let title = match (subject, self.view, self.issue()) {
+            (Some(w), _, _) if w.branch.is_empty() => format!(" {} · {} ", w.name, w.cwd),
+            (Some(w), _, _) => format!(" {} · {} ", w.name, w.branch),
+            (None, View::Issues, Some(i)) => format!(" {} · no worker; enter starts one ", i.issue.key),
+            _ => String::new(),
         };
         let block = Block::new()
             .borders(Borders::TOP)
-            .border_style(dim)
+            .border_style(DIM)
             .title(title);
-        let room = block.inner(preview).height as usize;
-        let text = match self.current() {
+        let room = block.inner(area).height as usize;
+        let text = match subject {
             Some(w) if w.id == self.preview.0 => self.preview.1.trim_end(),
             _ => "",
         };
@@ -348,28 +503,18 @@ impl Board {
             .iter()
             .map(|l| Line::raw(*l))
             .collect();
-        f.render_widget(Paragraph::new(tail).block(block), preview);
-
-        let name = self.current().map(|w| w.name.as_str()).unwrap_or_default();
-        let footer = match &self.mode {
-            Mode::Normal => Line::from(vec![
-                Span::styled(
-                    " enter focus · t tell · x close · a closed · q quit",
-                    dim,
-                ),
-                Span::raw(format!("   {}", self.flash)),
-            ]),
-            Mode::Tell(text) => Line::from(vec![
-                Span::styled(format!(" tell {name} › "), bold),
-                Span::raw(format!("{text}█")),
-            ]),
-            Mode::Close => Line::styled(
-                format!(" close {name} and clean up? y to confirm"),
-                Style::new().fg(Color::Yellow),
-            ),
-        };
-        f.render_widget(Paragraph::new(footer), foot);
+        f.render_widget(Paragraph::new(tail).block(block), area);
     }
+}
+
+fn heading(lines: &mut Vec<Line<'static>>, name: &'static str, count: usize) {
+    if !lines.is_empty() {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {name}"), BOLD),
+        Span::styled(format!(" {count}"), DIM),
+    ]));
 }
 
 fn watch(target: Arc<Mutex<Option<Worker>>>, tx: Sender<Msg>) {
@@ -445,9 +590,12 @@ pub fn run() -> Result<()> {
     let target = Arc::new(Mutex::new(None));
     let mut board = Board {
         store: Store::open()?,
+        view: View::Workers,
+        everyone: Vec::new(),
         workers: Vec::new(),
-        rows: Vec::new(),
-        selected: None,
+        issues: Vec::new(),
+        worker_at: None,
+        issue_at: None,
         show_closed: false,
         version: -1,
         preview: (0, String::new()),
