@@ -29,13 +29,29 @@ impl PaneState {
     }
 }
 
+pub enum Place {
+    Session { label: String, tab: String },
+    Tab(String),
+    Split { anchor: String, below: bool, ratio: u8 },
+}
+
+pub struct Tile {
+    pub pane: String,
+    pub rect: [f64; 4],
+}
+
+pub struct Tab {
+    pub label: String,
+    pub tiles: Vec<Tile>,
+}
+
 pub struct Spawn<'a> {
     pub session: &'a str,
     pub label: &'a str,
     pub cwd: &'a Path,
     pub argv: &'a [String],
     pub env: &'a [(String, String)],
-    pub beside: Option<&'a str>,
+    pub place: Place,
     pub keep_open: bool,
 }
 
@@ -48,6 +64,7 @@ pub trait Backend {
     fn focus(&self, pane: &Pane) -> Result<()>;
     fn close(&self, pane: &Pane) -> Result<()>;
     fn session_alive(&self, session: &str) -> bool;
+    fn tabs(&self, session: &str) -> Result<Vec<Tab>>;
 }
 
 pub fn get(name: &str) -> Result<Box<dyn Backend>> {

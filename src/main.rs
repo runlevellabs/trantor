@@ -294,7 +294,7 @@ struct SpawnArgs {
     /// Run this shell command as the worker instead of a known agent CLI
     #[arg(long, value_name = "CMD")]
     command: Option<String>,
-    /// Terminal session to open the tab in (default: the current one)
+    /// Rex session to open the worker in (default: trantor-workers, made on first use)
     #[arg(long)]
     session: Option<String>,
     /// Report the worker quiet after its screen is unchanged this long
