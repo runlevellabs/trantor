@@ -92,6 +92,13 @@ CREATE TABLE issues (
 );
 ALTER TABLE workers ADD COLUMN task TEXT NOT NULL DEFAULT '';
 ALTER TABLE workers ADD COLUMN tracker_id INTEGER NOT NULL DEFAULT 0;
+", "
+CREATE TABLE project_env (
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (project_id, key)
+);
 "];
 
 const WORKER_COLS: &str = "w.id, w.project_id, p.name, p.root, w.name, w.provider, w.model, \
@@ -302,6 +309,30 @@ impl Store {
             params![session, id],
         )?;
         Ok(())
+    }
+
+    pub fn env_defaults(&self, project_id: i64) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT key, value FROM project_env WHERE project_id = ?1 ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn env_set(&self, project_id: i64, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO project_env (project_id, key, value) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (project_id, key) DO UPDATE SET value = ?3",
+            params![project_id, key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn env_unset(&self, project_id: i64, key: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM project_env WHERE project_id = ?1 AND key = ?2",
+            params![project_id, key],
+        )? > 0)
     }
 
     fn select_workers(&self, filter: &str, args: &[&dyn ToSql]) -> Result<Vec<Worker>> {

@@ -25,6 +25,7 @@ cat > "$T/agent" <<'EOF'
 #!/bin/sh
 [ -n "${AGENT_WORK:-}" ] && sh -c "$AGENT_WORK"
 printf 'STATUS: %s\nSUMMARY: first turn\n' "${AGENT_STATUS:-DONE}" > "$COGITOR_REPORT"
+[ -n "${SHARED_DIR:-}" ] && printf 'SHARED_DIR: %s\n' "$SHARED_DIR" >> "$COGITOR_REPORT"
 while read -r line; do
   printf 'STATUS: DONE\nSUMMARY: told: %s\n' "$line" > "$COGITOR_REPORT"
 done
@@ -96,6 +97,22 @@ echo "TASK: ask" | cog spawn asker --command "$T/agent" --env AGENT_STATUS=QUEST
 rc cog wait --for 30s
 has "asker QUESTION" "$out" "QUESTION status passes through"
 ok "question"
+
+# project environment defaults; a flag wins over a default
+has "no environment defaults" "$(cog env)" "env starts empty"
+cog env set 'SHARED_DIR=<root>/target' AGENT_STATUS=BLOCKED > /dev/null
+has "SHARED_DIR=<root>/target" "$(cog env)" "env lists a default"
+echo "TASK: env" | cog spawn envy --command "$T/agent" --env AGENT_STATUS=DONE > /dev/null
+rc cog wait --for 30s envy
+has "envy DONE" "$out" "a flag wins over a default"
+has "SHARED_DIR: $REPO/target" "$(cat .cogitor/workers/envy/report.md)" "worker gets the default with <root> filled in"
+cog env unset SHARED_DIR AGENT_STATUS > /dev/null
+has "no environment defaults" "$(cog env)" "env unset removes defaults"
+rc cog env set 1BAD=x
+[ "$code" = 1 ] || fail "env set refuses a bad name" "$out"
+cog start --help | grep -q -- '--env' || fail "start takes --env"
+cog close envy > /dev/null
+ok "env"
 
 # worktree worker with a commit: worktree trashed at close, branch kept until merged
 echo "TASK: commit" | cog spawn beta --worktree --command "$T/agent" \
@@ -198,7 +215,7 @@ ok "cross-project lookup"
 
 # close everything; no tab may outlive its worker
 cog close alpha asker delta echo1 hooked > /dev/null
-left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|beta|gamma|delta|echo1|hooked)$' || true)
+left=$(rex window ls -s "$REX_SESSION" --json | jq -r '.windows[].label' | grep -Ec '^(alpha|asker|envy|beta|gamma|delta|echo1|hooked)$' || true)
 [ "$left" = 0 ] || fail "tabs left open: $left"
 rc cog spawn alpha --command "$T/agent" --spec /dev/null
 [ "$code" = 1 ] || fail "spawn refuses an existing ID"

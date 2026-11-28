@@ -179,6 +179,7 @@ pub struct StartOpts {
     pub permission: Option<String>,
     pub command: Option<String>,
     pub session: Option<String>,
+    pub env: Vec<String>,
     pub quiet: i64,
     pub keep_status: bool,
 }
@@ -232,7 +233,7 @@ pub fn start(store: &Store, key: &str, o: StartOpts) -> Result<()> {
             worktree: true,
             branch: Some(branch),
             task: Some((link.tracker_id, key.clone())),
-            env: Vec::new(),
+            env: o.env,
             session: o.session,
             quiet: o.quiet,
         },
