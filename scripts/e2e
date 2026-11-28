@@ -219,7 +219,11 @@ rc cog wait --for 5s hooked
 has "hooked WAITING Claude needs your permission to use Bash" "$out" "wait delivers the prompt"
 hook '{"hook_event_name":"PostToolUse"}'
 [ "$(state hooked)" = working ] || fail "tool hook returns the worker to working"
-hook '{"hook_event_name":"Stop"}'
+hook '{"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"started","background_tasks":[{"id":"bgba47pcg","type":"shell","status":"running","description":"Run sleep 25 in background","command":"sleep 25"}],"session_crons":[]}'
+rc cog wait --for 2s hooked
+case "$out" in *IDLE*) fail "a stop with a background task running raises no IDLE" "$out" ;; esac
+[ "$(state hooked)" = working ] || fail "a stop with a background task keeps the worker working"
+hook '{"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[],"session_crons":[]}'
 rc cog wait --for 5s hooked
 has "hooked IDLE" "$out" "a stop without a report is delivered"
 cog tell hooked "report now" > /dev/null
