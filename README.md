@@ -397,23 +397,6 @@ its scope and to write a report. To add your own rules, write them in
 | `TRANTOR_OPENER` | The command that opens an address in the browser. |
 | `TRANTOR_CLAUDE_MODEL` | The model for Claude workers, when `worker.model` is not set. |
 | `TRANTOR_TRACKER_TOKEN` | The tracker token, for a computer with no keychain. |
-| `TRANTOR_MIGRATE_FROM` | An old state directory to move. See "The earlier name". |
-
-## The earlier name
-
-Trantor had the name cogitor before. If you used cogitor, trantor moves your
-state for you:
-
-- The first command moves `~/.local/state/cogitor` to
-  `~/.local/state/trantor`. Stop the old daemon first with
-  `cogitor daemon stop`.
-- When you open a project, trantor changes the name of `.cogitor/` to
-  `.trantor/`. It does this only when each worker in the project is closed.
-- `trantor clean` also deletes merged branches that start with `cogitor/`.
-- A tracker keeps the keychain entry that it had, such as `cogitor-jira`.
-
-To move a state directory from a different location, give its path in
-`TRANTOR_MIGRATE_FROM` and run a command, for example `trantor status --all`.
 
 ## Develop
 
