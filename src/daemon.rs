@@ -146,8 +146,11 @@ fn track() {
         if let Err(e) = task::pulls(&store) {
             eprintln!("{} pull requests: {e:#}", now());
         }
-        if let Err(e) = task::sync(&store).and_then(|_| task::close_out(&store)) {
+        if let Err(e) = task::sync(&store) {
             eprintln!("{} tracker: {e:#}", now());
+        }
+        if let Err(e) = task::close_out(&store) {
+            eprintln!("{} close-out: {e:#}", now());
         }
         sleep(every);
     }
