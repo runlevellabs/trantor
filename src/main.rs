@@ -180,7 +180,15 @@ impl Ctx {
 }
 
 fn run() -> Result<u8> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // clap exits 2 on a usage error, which `wait` already uses for a
+            // timeout; an orchestrator must be able to tell them apart.
+            let _ = e.print();
+            return Ok(if e.use_stderr() { 64 } else { 0 });
+        }
+    };
     match &cli.cmd {
         Cmd::Daemon { cmd } => {
             match cmd {

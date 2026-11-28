@@ -39,7 +39,13 @@ finishes it.
 - [ ] Proactive reports: `wait --all` across projects
 - [ ] Batch launch of marked issues
 
-## M5 Linear
+## M5 GitHub and GitLab issues
+
+- [ ] GitHub issues implementation of `Tracker`, through `gh`
+- [ ] GitLab issues implementation of `Tracker`
+- [ ] A project can map to more than one tracker
+
+## M6 Linear
 
 - [ ] Linear implementation of `Tracker`
 

@@ -24,7 +24,7 @@ One binary, three faces over one state store:
 | Term | Meaning |
 |---|---|
 | Project | A repository, plus its tracker mapping |
-| Task | A ticket in Jira or Linear, or a local ad-hoc task |
+| Task | A ticket in Jira, GitHub, GitLab or Linear, or a local ad-hoc task |
 | Worker | An agent CLI in its own tab, bound to one task, worktree and branch |
 | Event | A worker state change: reported, quiet or dead |
 | Backend | The terminal that hosts workers. Rex today; native terminals later |

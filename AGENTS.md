@@ -7,8 +7,8 @@ and `TASKS.md` for what to build next.
 
 Cogitor is a command center for coding agents. One orchestrator session runs
 many workers, each in its own terminal tab, and one board shows what every
-worker is doing. Tickets come from Jira and Linear, and finished work cleans up
-after itself.
+worker is doing. Tickets come from Jira, GitHub issues, GitLab issues and
+Linear, and finished work cleans up after itself.
 
 ## Principles
 
@@ -51,6 +51,8 @@ src/worker.rs     spawn, tell, peek, key, wait, status, close
 src/agent.rs      how each agent CLI is launched
 src/cleanup.rs    worktree, branch and state cleanup
 src/daemon.rs     background loop that turns reports and pane state into events
+src/git.rs        git calls, argv only
+src/util.rs       time, paths, subprocess and table helpers
 src/mux/          terminal backends behind the Backend trait
 scripts/e2e       live end-to-end run against a real Rex session
 ```
